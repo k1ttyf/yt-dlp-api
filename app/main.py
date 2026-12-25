@@ -18,6 +18,7 @@ from starlette.responses import Response
 
 from app import __version__
 from app.api import admin, download, health, jobs, metrics, transcript, video
+from app.api.health import reset_youtube_connectivity_cache
 from app.core.config import ConfigService, SecurityConfig
 from app.core.errors import APIError, global_exception_handler
 from app.core.logging import configure_logging
@@ -28,6 +29,7 @@ from app.middleware.auth import configure_auth
 from app.middleware.rate_limit import RateLimitMiddleware
 from app.providers.manager import ProviderManager
 from app.providers.youtube import YouTubeProvider
+from app.services.cookie_rotator import cookie_rotation_scheduler
 from app.services.cookie_service import CookieService
 from app.services.download_queue import configure_download_queue, get_download_queue
 from app.services.download_worker import configure_download_worker, get_download_worker
@@ -70,6 +72,7 @@ class MetricsMiddleware(BaseHTTPMiddleware):
 _provider_manager: ProviderManager | None = None
 _cookie_service: CookieService | None = None
 _cleanup_task: asyncio.Task | None = None
+_cookie_rotator_task: asyncio.Task | None = None
 _disabled_providers: list[str] = []
 
 
@@ -105,7 +108,7 @@ async def _maintenance_scheduler(
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """Application lifespan manager for startup and shutdown."""
-    global _provider_manager, _cookie_service, _cleanup_task, _disabled_providers
+    global _provider_manager, _cookie_service, _cleanup_task, _cookie_rotator_task, _disabled_providers
 
     logger.info("Application starting", version=__version__)
 
@@ -216,6 +219,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     if config.providers.youtube.enabled and "youtube" not in _disabled_providers:
         youtube_config = {
             "cookie_path": config.providers.youtube.cookie_path,
+            "cookies_on_demand": config.providers.youtube.cookies_on_demand,
             "retry_attempts": config.providers.youtube.retry_attempts,
             "retry_backoff": config.providers.youtube.retry_backoff,
             "output_dir": config.storage.output_dir,  # For mock executor in test mode
@@ -244,12 +248,44 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     )
     logger.info("Cleanup scheduler started")
 
+    # Start background YouTube cookie keep-alive rotator outside test mode
+    yt_cfg = config.providers.youtube
+    if (
+        yt_cfg.enabled
+        and yt_cfg.cookie_path
+        and yt_cfg.cookie_rotate_interval > 0
+        and not config.testing.test_mode
+    ):
+        cookie_svc = _cookie_service
+
+        def _on_cookies_rotated() -> None:
+            cookie_svc._invalidate_cache("youtube")
+            reset_youtube_connectivity_cache()
+
+        _cookie_rotator_task = asyncio.create_task(
+            cookie_rotation_scheduler(
+                cookie_path=yt_cfg.cookie_path,
+                interval_seconds=float(yt_cfg.cookie_rotate_interval),
+                on_rotated=_on_cookies_rotated,
+            )
+        )
+        logger.info(
+            "Cookie rotation scheduler started",
+            interval_seconds=yt_cfg.cookie_rotate_interval,
+        )
+
     logger.info("Application startup complete", version=__version__)
 
     yield
 
     # Shutdown
     logger.info("Application shutting down")
+
+    if _cookie_rotator_task:
+        _cookie_rotator_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await _cookie_rotator_task
+        _cookie_rotator_task = None
 
     # Stop cleanup scheduler
     if _cleanup_task:

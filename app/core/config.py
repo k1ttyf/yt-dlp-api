@@ -109,6 +109,8 @@ class YouTubeProviderConfig(BaseConfigSection):
 
     enabled: bool = True
     cookie_path: Optional[str] = None
+    cookies_on_demand: bool = False
+    cookie_rotate_interval: int = 900  # seconds (0 disables background RotateCookies)
     retry_attempts: int = 3
     retry_backoff: List[int] = Field(default_factory=lambda: [2, 4, 8])
 

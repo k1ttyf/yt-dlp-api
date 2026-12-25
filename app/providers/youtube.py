@@ -55,6 +55,7 @@ class YouTubeProvider(VideoProvider):
         """
         self.config = config
         self.cookie_path: str = config.get("cookie_path") or "/app/cookies/youtube.txt"
+        self.cookies_on_demand: bool = bool(config.get("cookies_on_demand", False))
         self.retry_attempts: int = config.get("retry_attempts", 3)
         self.retry_backoff: list = config.get("retry_backoff", [2, 4, 8])
         self.output_dir: str = config.get("output_dir") or "/app/downloads"
@@ -114,6 +115,49 @@ class YouTubeProvider(VideoProvider):
         logger.warning("Could not extract video ID", url=url)
         return None
 
+    def _cookie_cli_args(self) -> List[str]:
+        """Return initial --cookies CLI args unless cookies_on_demand defers them."""
+        if self.cookies_on_demand:
+            return []
+        return ["--cookies", self.cookie_path]
+
+    async def _maybe_validate_cookie(self) -> None:
+        """Validate cookie upfront only when cookies are sent on every request."""
+        if self.cookie_service and not self.cookies_on_demand:
+            await self.cookie_service.validate_cookie("youtube")
+
+    @staticmethod
+    def _requires_cookie_auth(error_msg: str) -> bool:
+        """Return True if yt-dlp stderr indicates age-restriction, login, or bot gate."""
+        lowered = error_msg.lower()
+        auth_markers = (
+            "sign in to confirm your age",
+            "age-restricted",
+            "inappropriate for some users",
+            "confirm your age",
+            "sign in to confirm you",
+            "login_required",
+            "members-only",
+            "this video is private",
+            "private video",
+        )
+        return any(marker in lowered for marker in auth_markers)
+
+    @staticmethod
+    def _is_stale_cookie_error(error_msg: str) -> bool:
+        """Return True if yt-dlp warns that the supplied cookies were rotated/expired."""
+        lowered = error_msg.lower()
+        return "cookies are no longer valid" in lowered or "rotated in the browser" in lowered
+
+    @staticmethod
+    def _strip_cookies_arg(cmd: List[str]) -> List[str]:
+        """Return a copy of cmd with '--cookies <path>' removed."""
+        if "--cookies" not in cmd:
+            return list(cmd)
+        idx = cmd.index("--cookies")
+        end = min(len(cmd), idx + 2)
+        return [*cmd[:idx], *cmd[end:]]
+
     async def get_info(  # noqa: C901
         self, url: str, include_formats: bool = False, include_subtitles: bool = False
     ) -> Dict:
@@ -139,9 +183,8 @@ class YouTubeProvider(VideoProvider):
         if not video_id:
             raise InvalidURLError(f"Could not extract video ID from URL: {url}")
 
-        # Validate cookie before execution
-        if self.cookie_service:
-            await self.cookie_service.validate_cookie("youtube")
+        # Validate cookie before execution (skipped in on-demand mode)
+        await self._maybe_validate_cookie()
 
         logger.info(
             "Getting video info",
@@ -156,8 +199,7 @@ class YouTubeProvider(VideoProvider):
             "yt-dlp",
             "--dump-json",
             "--no-download",
-            "--cookies",
-            self.cookie_path,
+            *self._cookie_cli_args(),
         ]
 
         if not include_formats:
@@ -402,9 +444,8 @@ class YouTubeProvider(VideoProvider):
         if not video_id:
             raise InvalidURLError(f"Could not extract video ID from URL: {url}")
 
-        # Validate cookie before execution
-        if self.cookie_service:
-            await self.cookie_service.validate_cookie("youtube")
+        # Validate cookie before execution (skipped in on-demand mode)
+        await self._maybe_validate_cookie()
 
         logger.info(
             "Getting transcript",
@@ -431,8 +472,7 @@ class YouTubeProvider(VideoProvider):
                     tmpdir,
                     "--output",
                     "transcript.%(ext)s",
-                    "--cookies",
-                    self.cookie_path,
+                    *self._cookie_cli_args(),
                     url,
                 ]
 
@@ -530,9 +570,8 @@ class YouTubeProvider(VideoProvider):
         if not video_id:
             raise InvalidURLError(f"Could not extract video ID from URL: {url}")
 
-        # Validate cookie before execution
-        if self.cookie_service:
-            await self.cookie_service.validate_cookie("youtube")
+        # Validate cookie before execution (skipped in on-demand mode)
+        await self._maybe_validate_cookie()
 
         logger.info(
             "Starting download",
@@ -546,8 +585,7 @@ class YouTubeProvider(VideoProvider):
         # Build yt-dlp command
         cmd = [
             "yt-dlp",
-            "--cookies",
-            self.cookie_path,
+            *self._cookie_cli_args(),
             "--print",
             "after_move:filepath",  # Print final file path
             "--paths",
@@ -722,11 +760,31 @@ class YouTubeProvider(VideoProvider):
             result = await executor.execute(cmd, timeout)
             return subprocess.CompletedProcess(cmd, result.returncode, result.stdout, result.stderr)
 
-        # Real executions run against a private writable cookie copy:
-        # yt-dlp rewrites the jar on exit and the configured file may live
-        # on a read-only mount (BUG-002)
-        with exec_cookie_copy(cmd) as exec_cmd:
-            return await self._execute_attempts(exec_cmd, timeout)
+        # Real executions run against a private writable cookie copy and persist
+        # any rotated session tokens back into the cookie file on clean exit.
+        has_cookies = "--cookies" in cmd
+        try:
+            with exec_cookie_copy(cmd, persist_updates=True) as exec_cmd:
+                return await self._execute_attempts(exec_cmd, timeout)
+        except DownloadError as err:
+            err_text = str(err)
+            if (
+                not has_cookies
+                and self._requires_cookie_auth(err_text)
+                and self.cookie_path
+                and os.path.isfile(self.cookie_path)
+            ):
+                logger.info("youtube_retrying_with_cookies_for_restricted_video")
+                authed_cmd = [cmd[0], "--cookies", self.cookie_path, *cmd[1:]]
+                with exec_cookie_copy(authed_cmd, persist_updates=True) as exec_cmd:
+                    return await self._execute_attempts(exec_cmd, timeout)
+
+            if has_cookies and self._is_stale_cookie_error(err_text):
+                logger.warning("youtube_stale_cookies_retrying_without_cookies")
+                cookieless_cmd = self._strip_cookies_arg(cmd)
+                return await self._execute_attempts(cookieless_cmd, timeout)
+
+            raise
 
     async def _execute_attempts(  # noqa: C901
         self,

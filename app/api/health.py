@@ -167,14 +167,20 @@ def _build_youtube_probe_cmd(test_url: str) -> list[str]:
         "--print",
         "id",
     ]
-    try:
-        from app.main import get_cookie_service
+    on_demand = os.environ.get("APP_YOUTUBE_COOKIES_ON_DEMAND", "").lower() in (
+        "true",
+        "1",
+        "yes",
+    )
+    if not on_demand:
+        try:
+            from app.main import get_cookie_service
 
-        cookie_path = get_cookie_service().get_cookie_path("youtube")
-        if cookie_path and os.path.isfile(cookie_path):
-            cmd.extend(["--cookies", cookie_path])
-    except RuntimeError:
-        pass
+            cookie_path = get_cookie_service().get_cookie_path("youtube")
+            if cookie_path and os.path.isfile(cookie_path):
+                cmd.extend(["--cookies", cookie_path])
+        except RuntimeError:
+            pass
 
     cmd.append(test_url)
     return cmd

@@ -1671,3 +1671,109 @@ class TestGetTranscript:
             await youtube_provider.get_transcript("https://youtube.com/watch?v=dQw4w9WgXcQ")
 
         mock_cookie_service.validate_cookie.assert_awaited_once_with("youtube")
+
+
+class TestCookiesOnDemandAndFallback:
+    """Tests for cookies_on_demand (18+ fallback) and stale-cookie recovery."""
+
+    @pytest.mark.asyncio
+    async def test_on_demand_skips_cookies_for_public_video(self, tmp_path, mock_cookie_service):
+        """cookies_on_demand=True fetches public videos without --cookies."""
+        cookie_file = tmp_path / "youtube.txt"
+        cookie_file.write_text(
+            "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tx\n"
+        )
+        provider = YouTubeProvider(
+            {"cookie_path": str(cookie_file), "cookies_on_demand": True},
+            mock_cookie_service,
+        )
+
+        payload = {"id": "dQw4w9WgXcQ", "title": "Public", "duration": 10}
+        with patch("asyncio.create_subprocess_exec") as mock_subprocess:
+            mock_proc = AsyncMock()
+            mock_proc.returncode = 0
+            mock_proc.communicate = AsyncMock(return_value=(json.dumps(payload).encode(), b""))
+            mock_subprocess.return_value = mock_proc
+
+            info = await provider.get_info("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+
+            assert info["video_id"] == "dQw4w9WgXcQ"
+            assert "--cookies" not in mock_subprocess.call_args[0]
+            mock_cookie_service.validate_cookie.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_on_demand_retries_with_cookies_for_age_restricted_video(
+        self, tmp_path, mock_cookie_service
+    ):
+        """cookies_on_demand=True automatically retries 18+ videos with --cookies."""
+        cookie_file = tmp_path / "youtube.txt"
+        cookie_file.write_text(
+            "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tx\n"
+        )
+        provider = YouTubeProvider(
+            {"cookie_path": str(cookie_file), "cookies_on_demand": True},
+            mock_cookie_service,
+        )
+
+        first_proc = AsyncMock()
+        first_proc.returncode = 1
+        first_proc.communicate = AsyncMock(
+            return_value=(b"", b"ERROR: [youtube] abc12345678: Sign in to confirm your age.")
+        )
+
+        second_proc = AsyncMock()
+        second_proc.returncode = 0
+        second_proc.communicate = AsyncMock(
+            return_value=(json.dumps({"id": "abc12345678", "title": "18+ Video"}).encode(), b"")
+        )
+
+        with patch(
+            "asyncio.create_subprocess_exec", side_effect=[first_proc, second_proc]
+        ) as mock_subprocess:
+            info = await provider.get_info("https://www.youtube.com/watch?v=abc12345678")
+
+            assert info["title"] == "18+ Video"
+            assert mock_subprocess.call_count == 2
+            assert "--cookies" not in mock_subprocess.call_args_list[0][0]
+            assert "--cookies" in mock_subprocess.call_args_list[1][0]
+
+    @pytest.mark.asyncio
+    async def test_stale_cookies_fallback_to_cookieless_for_public_video(
+        self, tmp_path, mock_cookie_service
+    ):
+        """When cookies are rotated/invalid, public video retries once without --cookies."""
+        cookie_file = tmp_path / "youtube.txt"
+        cookie_file.write_text(
+            "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tx\n"
+        )
+        provider = YouTubeProvider(
+            {"cookie_path": str(cookie_file), "cookies_on_demand": False},
+            mock_cookie_service,
+        )
+
+        stale_proc = AsyncMock()
+        stale_proc.returncode = 1
+        stale_proc.communicate = AsyncMock(
+            return_value=(
+                b"",
+                b"WARNING: [youtube] The provided YouTube account cookies are no longer valid. "
+                b"They have likely been rotated in the browser as a security measure.\n"
+                b"ERROR: [youtube] dQw4w9WgXcQ: Sign in to confirm you're not a bot.",
+            )
+        )
+
+        ok_proc = AsyncMock()
+        ok_proc.returncode = 0
+        ok_proc.communicate = AsyncMock(
+            return_value=(json.dumps({"id": "dQw4w9WgXcQ", "title": "Recovered"}).encode(), b"")
+        )
+
+        with patch(
+            "asyncio.create_subprocess_exec", side_effect=[stale_proc, ok_proc]
+        ) as mock_subprocess:
+            info = await provider.get_info("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+
+            assert info["title"] == "Recovered"
+            assert mock_subprocess.call_count == 2
+            assert "--cookies" in mock_subprocess.call_args_list[0][0]
+            assert "--cookies" not in mock_subprocess.call_args_list[1][0]

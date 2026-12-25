@@ -26,6 +26,7 @@ services:
     pids_limit: 200
     depends_on:
       - bgutil-provider
+      - warp
     labels:
       - autoheal=true
 
@@ -55,11 +56,14 @@ services:
       # Provider configuration
       - APP_YOUTUBE_ENABLED=true
       - APP_YOUTUBE_COOKIE_PATH=/app/cookies/youtube.txt
+      - APP_YOUTUBE_COOKIES_ON_DEMAND=${COOKIES_ON_DEMAND:-true}
+      - APP_YOUTUBE_COOKIE_ROTATE_INTERVAL=${COOKIE_ROTATE_INTERVAL:-900}
       - YTDLP_POT_PROVIDER_URL=${YTDLP_POT_PROVIDER_URL:-http://bgutil-provider:4416}
-      - YTDLP_PROXY=${YTDLP_PROXY:-}
+      - YTDLP_PROXY=${YTDLP_PROXY:-http://warp:1080}
+      - NO_PROXY=localhost,127.0.0.1,bgutil-provider
 
       # Degraded mode - set to true to start without valid cookies
-      - APP_SECURITY_ALLOW_DEGRADED_START=${ALLOW_DEGRADED_START:-false}
+      - APP_SECURITY_ALLOW_DEGRADED_START=${ALLOW_DEGRADED_START:-true}
 
       # Monitoring
       - APP_MONITORING_METRICS_ENABLED=${METRICS_ENABLED:-true}
@@ -131,6 +135,34 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  warp:
+    image: caomingjun/warp:latest
+    container_name: ytdlp-warp
+    restart: unless-stopped
+    device_cgroup_rules:
+      - 'c 10:200 rwm'
+    ports:
+      - "127.0.0.1:1080:1080"
+    expose:
+      - "1080"
+    environment:
+      - WARP_SLEEP=2
+    cap_add:
+      - NET_ADMIN
+      - MKNOD
+      - AUDIT_WRITE
+    sysctls:
+      - net.ipv6.conf.all.disable_ipv6=0
+      - net.ipv4.conf.all.src_valid_mark=1
+    volumes:
+      - warp-data:/var/lib/cloudflare-warp
+    mem_limit: 256m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   autoheal:
     image: willfarrell/autoheal
     restart: unless-stopped
@@ -147,8 +179,6 @@ networks:
     name: ytdlp-network
     driver: bridge
 
-# Named volumes (optional, uncomment for Docker-managed volumes)
-# volumes:
-#   downloads:
-#   cookies:
-#   logs:
+# Named volumes
+volumes:
+  warp-data:

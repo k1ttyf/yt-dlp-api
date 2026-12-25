@@ -362,6 +362,13 @@ class StartupValidator:
         Returns:
             ComponentCheckResult with appropriate critical flag based on mode.
         """
+        if provider == "youtube" and self.config.providers.youtube.cookies_on_demand:
+            return ComponentCheckResult(
+                name="cookies",
+                passed=True,
+                critical=False,
+                message=f"Cookies on-demand active ({message}); public videos remain enabled",
+            )
         if self.allow_degraded:
             # In test mode, don't disable providers (we use mocks)
             if not _is_test_mode():
@@ -489,15 +496,17 @@ class StartupValidator:
         if "--remote-components" not in existing_content:
             lines.append("--remote-components ejs:github")
 
-        if "--force-ipv4" not in existing_content:
+        proxy_url = os.environ.get("YTDLP_PROXY", "").strip()
+        has_valid_proxy = self._is_safe_config_token(proxy_url)
+
+        if not has_valid_proxy and "--force-ipv4" not in existing_content:
             lines.append("--force-ipv4")
 
         pot_url = os.environ.get("YTDLP_POT_PROVIDER_URL", "").strip()
         if self._is_safe_config_token(pot_url) and "youtubepot-bgutilhttp:" not in existing_content:
             lines.append(f'--extractor-args "youtubepot-bgutilhttp:base_url={pot_url}"')
 
-        proxy_url = os.environ.get("YTDLP_PROXY", "").strip()
-        if self._is_safe_config_token(proxy_url) and "--proxy" not in existing_content:
+        if has_valid_proxy and "--proxy" not in existing_content:
             lines.append(f'--proxy "{proxy_url}"')
 
         return lines

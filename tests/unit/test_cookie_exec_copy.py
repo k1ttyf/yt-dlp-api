@@ -80,3 +80,49 @@ class TestExecCookieCopy:
 
         assert copy_path is not None
         assert not os.path.exists(copy_path)
+
+    def test_persist_updates_merges_rotated_tokens(self, tmp_path):
+        """When persist_updates=True, rotated tokens are merged back on clean exit."""
+        initial = (
+            "# Netscape HTTP Cookie File\n"
+            "#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t1999999999\t__Secure-1PSID\tpsid-val\n"
+            "#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t1999999999\t__Secure-1PSIDTS\told-ts\n"
+        )
+        rotated = (
+            "# Netscape HTTP Cookie File\n"
+            ".youtube.com\tTRUE\t/\tTRUE\t1999999999\t__Secure-1PSID\tpsid-val\n"
+            ".youtube.com\tTRUE\t/\tTRUE\t1999999999\t__Secure-1PSIDTS\tnew-ts\n"
+            ".youtube.com\tTRUE\t/\tTRUE\t1999999999\tSIDCC\tnew-sidcc\n"
+        )
+        cookie_file = tmp_path / "youtube.txt"
+        cookie_file.write_text(initial)
+
+        cmd = ["yt-dlp", "--cookies", str(cookie_file), "url"]
+        with exec_cookie_copy(cmd, persist_updates=True) as exec_cmd, open(exec_cmd[2], "w") as f:
+            f.write(rotated)
+
+        updated = cookie_file.read_text()
+        assert (
+            "#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t1999999999\t__Secure-1PSIDTS\tnew-ts" in updated
+        )
+        assert "SIDCC\tnew-sidcc" in updated
+
+    def test_persist_updates_aborts_if_core_auth_stripped(self, tmp_path):
+        """Write-back is skipped when yt-dlp strips core auth cookies on a failed session."""
+        initial = (
+            "# Netscape HTTP Cookie File\n"
+            ".youtube.com\tTRUE\t/\tTRUE\t1999999999\t__Secure-1PSID\tpsid-val\n"
+            ".youtube.com\tTRUE\t/\tTRUE\t1999999999\t__Secure-1PSIDTS\told-ts\n"
+        )
+        stripped = (
+            "# Netscape HTTP Cookie File\n"
+            ".youtube.com\tTRUE\t/\tTRUE\t1999999999\tVISITOR_INFO1_LIVE\tabc\n"
+        )
+        cookie_file = tmp_path / "youtube.txt"
+        cookie_file.write_text(initial)
+
+        cmd = ["yt-dlp", "--cookies", str(cookie_file), "url"]
+        with exec_cookie_copy(cmd, persist_updates=True) as exec_cmd, open(exec_cmd[2], "w") as f:
+            f.write(stripped)
+
+        assert cookie_file.read_text() == initial
