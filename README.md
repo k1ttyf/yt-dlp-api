@@ -14,7 +14,7 @@ FastAPI service for downloading videos, pulling metadata and engagement counts, 
 - `POST /api/v1/cancel` and `POST /api/v1/jobs/{job_id}/cancel` drop queued jobs or stop a running `yt-dlp` subprocess (`SIGTERM`, then `SIGKILL`).
 - `GET /api/v1/info` returns video metadata along with view, like, comment, and subscriber counts (plus optional formats and subtitles). `GET /api/v1/transcript` returns subtitles or auto-captions as JSON, plain text, SRT, or VTT without downloading media.
 - Optional HMAC-signed webhooks notify your service on `job.completed`, `job.failed`, and `job.cancelled` (including cache hits), restricted to an explicit host allowlist.
-- For datacenter IPs, the stack pairs `curl-cffi` TLS impersonation, Node.js 22 with `yt-dlp-ejs`, and a `bgutil-ytdlp-pot-provider` sidecar for Proof-of-Origin (PO) tokens. Each run uses a temporary copy of the cookie file, and container health checks hit `/liveness` so they don't burn YouTube sessions.
+- For datacenter IPs, the stack pairs a Cloudflare WARP proxy sidecar (`ytdlp-warp`), `curl-cffi` TLS impersonation, Node.js 22 with `yt-dlp-ejs`, and `bgutil-ytdlp-pot-provider` for Proof-of-Origin (PO) tokens. Public videos download without cookies by default (`COOKIES_ON_DEMAND=true`), while a background `RotateCookies` loop refreshes `__Secure-1PSIDTS` every 15 minutes for 18+ and login-gated videos. Container health checks hit `/liveness` so they don't burn YouTube sessions.
 
 ## Quick start
 
@@ -38,9 +38,10 @@ docker compose up -d --build
 curl http://localhost:8000/liveness
 ```
 
-This starts three containers:
+This starts four containers:
 - `ytdlp-api`: the FastAPI service (port `8000`, metrics on `9090`).
 - `bgutil-provider`: local PO token generator (`brainicism/bgutil-ytdlp-pot-provider`) used by `yt-dlp` on datacenter IPs.
+- `ytdlp-warp`: local Cloudflare WARP HTTP/SOCKS5 proxy bound to `127.0.0.1:1080` on the host (`YTDLP_PROXY=http://warp:1080`).
 - `autoheal`: restarts `ytdlp-api` if its `/liveness` probe fails.
 
 ### Local development
@@ -212,21 +213,31 @@ def verify_webhook_signature(raw_body: bytes, signature_header: str, secret: str
 
 ## Cookie setup (YouTube on a VPS)
 
-YouTube invalidates cookies within hours if you export them from a browser session that stays open (background token rotation) or if you create the session on a home IP and reuse it from a datacenter VPS.
+With `COOKIES_ON_DEMAND=true` (the default in `docker-compose.yml` and `config.yaml`), regular public videos download without cookies through `ytdlp-warp` and `bgutil-provider`. Cookies are only used when YouTube requires sign-in or 18+ age verification, and a background `RotateCookies` task refreshes short-lived tokens (`__Secure-1PSIDTS`, `SIDCC`) every 15 minutes so the session stays alive without storing your Google password or fighting 2FA.
 
-To export a session bound to your server's IP so YouTube doesn't flag an IP change or rotate the token in the background:
+YouTube still invalidates a cookie file within hours if:
+- you export it from a browser window that stays open (the browser keeps rotating `__Secure-1PSIDTS` in the background),
+- you use your personal Google account that is actively open on a phone or desktop, or
+- you sign in from a home IP and then use the cookie from a different server/proxy IP.
 
-### Step 1. Open an SSH SOCKS5 tunnel to your VPS
+To export a clean session bound to the exact same WARP egress IP that `ytdlp-api` and the 15-minute rotator use, start the stack on your VPS first (`docker compose up -d`) so `ytdlp-warp` is listening on `127.0.0.1:1080`, then follow the steps below.
 
-Run this on your local machine and leave the terminal open while you export:
+### Step 1. Forward port `1080` to the server's WARP proxy
+
+Run this in a terminal on your local machine and leave it open while you export:
 
 ```bash
-ssh -D 1080 user@YOUR_SERVER_IP
+ssh -L 1080:127.0.0.1:1080 user@YOUR_SERVER_IP
 ```
+
+> If you disabled the `warp` container (`YTDLP_PROXY=`), use a plain SSH SOCKS5 tunnel instead so the login happens from the VPS's own IP:
+> ```bash
+> ssh -D 1080 user@YOUR_SERVER_IP
+> ```
 
 ### Step 2. Launch an isolated Incognito browser through the tunnel
 
-Start a separate Chrome profile routed through `socks5://127.0.0.1:1080` and open `robots.txt` directly so YouTube's feed scripts don't rotate tokens:
+Open a second terminal on your local machine and start a separate Chrome profile routed through `socks5://127.0.0.1:1080`, pointing straight at `robots.txt` so YouTube's home-feed scripts don't run:
 
 **Windows (PowerShell):**
 ```powershell
@@ -244,52 +255,77 @@ google-chrome \
   --incognito "https://www.youtube.com/robots.txt"
 ```
 
-### Step 3. Log in, export from `robots.txt`, and close immediately
+*(On macOS, replace `google-chrome` with `"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"`.)*
 
-1. Install [Get cookies.txt LOCALLY](https://chromewebstore.google.com/detail/get-cookiestxt-locally/cclelndahbckbenkjhflpdbgdldlbecc) (or [cookies.txt](https://addons.mozilla.org/en-US/firefox/addon/cookies-txt/) on Firefox) and allow it in Incognito (`chrome://extensions`).
-2. Sign in with a separate Google account rather than your personal one.
-3. Go back to `https://www.youtube.com/robots.txt` and export the cookies in Netscape format as `youtube.txt`.
-4. **Close the Incognito window immediately** without clicking "Sign out", delete the temporary profile directory (`$env:TEMP\yt-cookie-profile` or `/tmp/yt-cookie-profile`), and close the SSH tunnel.
+### Step 3. Sign in, export from `robots.txt`, and close the browser right away
 
-### Step 4. Upload and hot-reload on the server
+1. Prepare a **dedicated Google account** that is not logged in on your phone or main browser. If you need 18+ downloads, make sure the account's birthday is 18+ and any age check on YouTube has already been completed once.
+2. In the temporary Chrome window, install [Get cookies.txt LOCALLY](https://chromewebstore.google.com/detail/get-cookiestxt-locally/cclelndahbckbenkjhflpdbgdldlbecc) (or [cookies.txt](https://addons.mozilla.org/en-US/firefox/addon/cookies-txt/) on Firefox), open `chrome://extensions`, go to the extension's **Details**, and turn on **Allow in Incognito**.
+3. Open `https://accounts.google.com` in that Incognito window and sign in to your dedicated account. Do not browse the YouTube feed or play videos.
+4. Navigate straight to `https://www.youtube.com/robots.txt`, click **Get cookies.txt LOCALLY**, choose **Netscape** format, and save the file as `youtube.txt`. Quick sanity check: the file should start with `# Netscape HTTP Cookie File` and contain `.youtube.com` lines such as `__Secure-1PSID` and `__Secure-1PSIDTS`.
+5. **Close the entire Incognito browser window immediately** — never click "Sign out", because signing out revokes the session token on Google's side.
+6. Delete the temporary browser profile and close the SSH tunnel (`Ctrl+C`):
+
+   **Windows (PowerShell):**
+   ```powershell
+   Remove-Item -Recurse -Force "$env:TEMP\yt-cookie-profile"
+   ```
+
+   **macOS / Linux:**
+   ```bash
+   rm -rf /tmp/yt-cookie-profile
+   ```
+
+### Step 4. Upload to the server and verify auto-rotation
 
 ```bash
-# Copy to the server
+# 1. Copy youtube.txt into ./cookies/ on the server
 scp ./youtube.txt user@YOUR_SERVER_IP:~/yt-dlp-api/cookies/youtube.txt
 
-# Ensure container user (UID 1000) can read the file
-ssh user@YOUR_SERVER_IP "sudo chown 1000:1000 ~/yt-dlp-api/cookies/youtube.txt"
+# 2. Set ownership for the container user (UID 1000) and restrict permissions
+ssh user@YOUR_SERVER_IP "sudo chown 1000:1000 ~/yt-dlp-api/cookies/youtube.txt && sudo chmod 600 ~/yt-dlp-api/cookies/youtube.txt"
 
-# Hot-reload cookies without restarting the API (also resets the /health cache)
+# 3. Hot-reload cookies without restarting (resets the /health cache too)
 curl -X POST http://localhost:8000/api/v1/admin/reload-cookie \
   -H "X-API-Key: your-api-key" \
   -H "Content-Type: application/json" \
   -d '{"provider": "youtube"}'
 
-# Optional: validate cookie health and expiry age
+# 4. Validate cookie format, auth cookies, and age
 curl -X POST http://localhost:8000/api/v1/admin/validate-cookie \
   -H "X-API-Key: your-api-key" \
   -H "Content-Type: application/json" \
   -d '{"provider": "youtube"}'
 ```
 
-> **Note:** Each API run copies `cookies/youtube.txt` to a temporary file before invoking `yt-dlp`. If you run `yt-dlp` by hand with `docker exec`, copy `/app/cookies/youtube.txt` to `/tmp/test.txt` first so `yt-dlp` doesn't rewrite the original.
+If `ytdlp-api` started before `youtube.txt` existed, restart it once (`docker compose restart ytdlp-api`) or wait for the next 15-minute `RotateCookies` cycle. You can check rotation events in the container logs:
+
+```bash
+docker logs ytdlp-api 2>&1 | grep cookie_rotat
+```
+
+> **Note:** Each `yt-dlp` subprocess runs against a private temporary copy of `cookies/youtube.txt` and atomically merges rotated session tokens (`__Secure-1PSIDTS`, `SIDCC`) back while protecting long-lived `SID` / `__Secure-1PSID` cookies. If you test `yt-dlp` manually via `docker exec`, copy `/app/cookies/youtube.txt` to `/tmp/test.txt` first so a manual run doesn't overwrite the file directly:
+> ```bash
+> docker exec ytdlp-api sh -c "cp /app/cookies/youtube.txt /tmp/test.txt && yt-dlp --cookies /tmp/test.txt --simulate --print id https://www.youtube.com/watch?v=jNQXAC9IVRw && rm -f /tmp/test.txt"
+> ```
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    C[API consumers] -->|X-API-Key| A[FastAPI app]
-    A --> RL[Rate limiter\ntoken bucket per key]
-    A --> V[Validation\nURL / format / template]
-    A --> Q[Job cache & queue\ndeduplication + concurrency]
-    Q --> W[Download worker\nretries + cancellation]
-    W --> Y[yt-dlp subprocess\nffmpeg / Node.js 22 / curl-cffi]
-    P[bgutil-provider\nPO Token sidecar :4416] --> Y
-    Y --> S[(Storage\n1h TTL cleanup)]
-    W -->|job.completed / failed / cancelled| WH[Webhook delivery\nHMAC + allowlist]
-    A --> M[Prometheus /metrics]
-    CK[Cookie service\ntemp copy + hot reload] --> Y
+    C["API consumers"] -->|X-API-Key| A["FastAPI app"]
+    A --> RL["Rate limiter\ntoken bucket per key"]
+    A --> V["Validation\nURL / format / template"]
+    A --> Q["Job cache & queue\ndeduplication + concurrency"]
+    Q --> W["Download worker\nretries + cancellation"]
+    W --> Y["yt-dlp subprocess\nffmpeg / Node.js 22 / curl-cffi"]
+    P["bgutil-provider\nPO Token sidecar :4416"] --> Y
+    WP["ytdlp-warp\nCloudflare WARP :1080"] --> Y
+    Y --> S[("Storage\n1h TTL cleanup")]
+    W -->|job.completed / failed / cancelled| WH["Webhook delivery\nHMAC + allowlist"]
+    A --> M["Prometheus /metrics"]
+    CK["Cookie service & rotator\n15m RotateCookies + 18+ on-demand"] --> Y
+    WP --> CK
 ```
 
 ## Configuration
@@ -301,8 +337,10 @@ Common `.env` / environment variables (full reference: [CONFIGURATION.md](CONFIG
 | `API_KEY` / `APP_SECURITY_API_KEYS` | (required) | JSON array of API keys, e.g. `["key1", "key2"]` |
 | `ALLOW_DEGRADED_START` / `APP_SECURITY_ALLOW_DEGRADED_START` | `false` | Start without valid cookies |
 | `APP_YOUTUBE_COOKIE_PATH` | `/app/cookies/youtube.txt` | Path to the Netscape cookie file |
+| `COOKIES_ON_DEMAND` / `APP_YOUTUBE_COOKIES_ON_DEMAND` | `true` (in `docker-compose.yml` / `config.yaml`) | Download public videos without cookies; retry with cookies only for 18+ / sign-in videos |
+| `COOKIE_ROTATE_INTERVAL` / `APP_YOUTUBE_COOKIE_ROTATE_INTERVAL` | `900` | Seconds between background `RotateCookies` refreshes (`0` disables) |
 | `YTDLP_POT_PROVIDER_URL` | `http://bgutil-provider:4416` | `bgutil` PO token HTTP provider URL |
-| `YTDLP_PROXY` | – | Optional HTTP/SOCKS5 proxy for `yt-dlp` |
+| `YTDLP_PROXY` | `http://warp:1080` (in `docker-compose.yml`) | HTTP/SOCKS5 proxy used by `yt-dlp` and the cookie rotator |
 | `WEBHOOKS_ENABLED` / `APP_WEBHOOKS_ENABLED` | `false` | Master switch for job webhooks |
 | `WEBHOOKS_ALLOWED_HOSTS` / `APP_WEBHOOKS_ALLOWED_HOSTS` | `[]` | Comma-separated list or JSON array of allowed webhook hosts |
 | `WEBHOOKS_SECRET` / `APP_WEBHOOKS_SECRET` | – | Optional HMAC-SHA256 signing secret |
