@@ -49,6 +49,7 @@ class WebhookService:
         secret: Optional[str] = None,
         timeout: float = 5.0,
         max_retries: int = 3,
+        cache_delay: float = 2.0,
     ) -> None:
         """Initialize the webhook service.
 
@@ -58,12 +59,14 @@ class WebhookService:
             secret: HMAC-SHA256 key; when set, deliveries carry a signature.
             timeout: Seconds per delivery attempt.
             max_retries: Total delivery attempts before giving up.
+            cache_delay: Seconds to delay webhook delivery on cache hits.
         """
         self.enabled = enabled
         self.allowed_hosts = allowed_hosts or []
         self.secret = secret
         self.timeout = timeout
         self.max_retries = max_retries
+        self.cache_delay = max(0.0, cache_delay)
         self._delivery_tasks: set[asyncio.Task[bool]] = set()
 
     def validate_url(self, webhook_url: str) -> WebhookValidationResult:
@@ -171,11 +174,24 @@ class WebhookService:
         MetricsCollector.record_webhook_delivery(event=event, status="failed")
         return False
 
+    async def _deliver_after_delay(
+        self,
+        webhook_url: str,
+        event: str,
+        payload: Dict[str, Any],
+        delay: float,
+    ) -> bool:
+        """Sleep for delay seconds before delivering a webhook notification."""
+        if delay > 0:
+            await asyncio.sleep(delay)
+        return await self.deliver(webhook_url, event, payload)
+
     def schedule_delivery(
         self,
         webhook_url: str,
         event: str,
         payload: Dict[str, Any],
+        delay: float = 0.0,
     ) -> None:
         """Schedule a fire-and-forget webhook delivery on the running event loop.
 
@@ -183,10 +199,16 @@ class WebhookService:
             webhook_url: Validated destination URL.
             event: Event name (e.g. "job.completed", "job.failed").
             payload: JSON-serializable notification body.
+            delay: Optional delay in seconds before sending the webhook.
         """
         if not self.enabled or not webhook_url:
             return
-        task = asyncio.create_task(self.deliver(webhook_url, event, payload))
+        coro = (
+            self._deliver_after_delay(webhook_url, event, payload, delay)
+            if delay > 0
+            else self.deliver(webhook_url, event, payload)
+        )
+        task = asyncio.create_task(coro)
         self._delivery_tasks.add(task)
         task.add_done_callback(self._delivery_tasks.discard)
 
@@ -231,6 +253,7 @@ def configure_webhook_service(
     secret: Optional[str] = None,
     timeout: float = 5.0,
     max_retries: int = 3,
+    cache_delay: float = 2.0,
 ) -> WebhookService:
     """Configure and initialize the global webhook service."""
     global _webhook_service
@@ -240,6 +263,7 @@ def configure_webhook_service(
         secret=secret,
         timeout=timeout,
         max_retries=max_retries,
+        cache_delay=cache_delay,
     )
     return _webhook_service
 

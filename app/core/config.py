@@ -224,6 +224,11 @@ class WebhooksConfig(BaseConfigSection):
     )
     timeout: float = 5.0  # seconds per delivery attempt
     max_retries: int = 3
+    cache_delay: float = Field(
+        default=2.0,
+        ge=0.0,
+        validation_alias=AliasChoices("APP_WEBHOOKS_CACHE_DELAY", "WEBHOOKS_CACHE_DELAY"),
+    )
 
     model_config = SettingsConfigDict(env_prefix="APP_WEBHOOKS_", populate_by_name=True)
 

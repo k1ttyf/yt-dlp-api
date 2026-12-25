@@ -193,6 +193,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         secret=config.webhooks.secret,
         timeout=config.webhooks.timeout,
         max_retries=config.webhooks.max_retries,
+        cache_delay=config.webhooks.cache_delay,
     )
     logger.info(
         "Webhook service configured",

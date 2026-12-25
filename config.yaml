@@ -56,3 +56,4 @@ webhooks:
   secret: null  # HMAC-SHA256 signing key; override with APP_WEBHOOKS_SECRET
   timeout: 5  # seconds per delivery attempt
   max_retries: 3
+  cache_delay: 2.0  # seconds to delay webhook delivery on cache hits

@@ -174,8 +174,50 @@ class TestGlobalService:
     def test_configure_roundtrip(self):
         """configure_webhook_service installs the global instance."""
         service = configure_webhook_service(
-            enabled=True, allowed_hosts=["hooks.example.com"], secret="s"
+            enabled=True,
+            allowed_hosts=["hooks.example.com"],
+            secret="s",
+            cache_delay=3.5,
         )
 
         assert get_webhook_service() is service
         assert get_webhook_service().enabled is True
+        assert get_webhook_service().cache_delay == 3.5
+
+    @pytest.mark.asyncio
+    async def test_schedule_delivery_respects_delay(self, monkeypatch):
+        """Delayed cache-hit webhook waits before invoking deliver."""
+        import asyncio
+        from unittest.mock import AsyncMock
+
+        service = WebhookService(
+            enabled=True,
+            allowed_hosts=["hooks.example.com"],
+            cache_delay=0.05,
+        )
+        deliver_mock = AsyncMock(return_value=True)
+        monkeypatch.setattr(service, "deliver", deliver_mock)
+
+        service.schedule_delivery(
+            "https://hooks.example.com/cache",
+            "job.completed",
+            {"job_id": "j-1"},
+            delay=service.cache_delay,
+        )
+        await asyncio.sleep(0.01)
+        deliver_mock.assert_not_awaited()
+
+        await asyncio.sleep(0.07)
+        deliver_mock.assert_awaited_once_with(
+            "https://hooks.example.com/cache",
+            "job.completed",
+            {"job_id": "j-1"},
+        )
+
+    def test_webhooks_config_parses_cache_delay_env(self, monkeypatch):
+        """WEBHOOKS_CACHE_DELAY overrides default cache_delay."""
+        from app.core.config import WebhooksConfig
+
+        assert WebhooksConfig().cache_delay == 2.0
+        monkeypatch.setenv("WEBHOOKS_CACHE_DELAY", "1.5")
+        assert WebhooksConfig().cache_delay == 1.5

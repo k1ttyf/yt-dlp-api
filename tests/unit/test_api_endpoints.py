@@ -1473,8 +1473,14 @@ class TestDownloadWebhookParam:
             app, mock_provider_manager, mock_job_service, mock_download_queue, mock_download_worker
         )
 
-        wh_service = WebhookService(enabled=True, allowed_hosts=["hooks.example.com"])
+        wh_service = WebhookService(
+            enabled=True,
+            allowed_hosts=["hooks.example.com"],
+            cache_delay=0.0,
+        )
         wh_service.deliver = AsyncMock(return_value=True)  # type: ignore[method-assign]
+        schedule_spy = MagicMock(wraps=wh_service.schedule_delivery)
+        wh_service.schedule_delivery = schedule_spy  # type: ignore[method-assign]
         app.dependency_overrides[download_module.get_webhook_service] = lambda: wh_service
 
         response = self._post(
@@ -1498,6 +1504,8 @@ class TestDownloadWebhookParam:
             duration=0.0,
         )
         mock_download_queue.enqueue.assert_not_called()
+        schedule_spy.assert_called_once()
+        assert schedule_spy.call_args.kwargs["delay"] == wh_service.cache_delay
         wh_service.deliver.assert_awaited_once()
         call_args = wh_service.deliver.call_args[0]
         assert call_args[0] == "https://hooks.example.com/cached"

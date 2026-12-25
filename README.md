@@ -149,6 +149,7 @@ Webhooks are disabled by default and require a hostname or IP allowlist to block
 WEBHOOKS_ENABLED=true
 WEBHOOKS_ALLOWED_HOSTS=bot.example.com,203.0.113.10
 WEBHOOKS_SECRET=your-hmac-signing-secret   # optional, enables X-Webhook-Signature
+WEBHOOKS_CACHE_DELAY=2.0                   # optional delay (seconds) for cached hits
 ```
 
 Restart or recreate the container after updating `.env`:
@@ -169,7 +170,7 @@ curl -X POST http://localhost:8000/api/v1/download \
   }'
 ```
 
-If the file is already cached on disk, the API returns a fresh `job_id` backed by the cached file, skips `yt-dlp`, and sends `job.completed` to `webhook_url` right away. If another job is already downloading the same video, the API returns a distinct `job_id` linked to that active download and notifies your `webhook_url` with your own `job_id` when it finishes.
+If the file is already cached on disk, the API returns a fresh `job_id` backed by the cached file, skips `yt-dlp`, and sends `job.completed` to `webhook_url` after `WEBHOOKS_CACHE_DELAY` seconds (default `2.0`s, so your caller has time to persist the `202` `job_id` first). If another job is already downloading the same video, the API returns a distinct `job_id` linked to that active download and notifies your `webhook_url` with your own `job_id` as soon as it finishes.
 
 Failed deliveries (non-2xx responses or network errors) retry up to `max_retries` times (default `3`) with `1s`, `2s`, and `4s` backoff, without following redirects.
 
@@ -305,6 +306,7 @@ Common `.env` / environment variables (full reference: [CONFIGURATION.md](CONFIG
 | `WEBHOOKS_ENABLED` / `APP_WEBHOOKS_ENABLED` | `false` | Master switch for job webhooks |
 | `WEBHOOKS_ALLOWED_HOSTS` / `APP_WEBHOOKS_ALLOWED_HOSTS` | `[]` | Comma-separated list or JSON array of allowed webhook hosts |
 | `WEBHOOKS_SECRET` / `APP_WEBHOOKS_SECRET` | – | Optional HMAC-SHA256 signing secret |
+| `WEBHOOKS_CACHE_DELAY` / `APP_WEBHOOKS_CACHE_DELAY` | `2.0` | Delay in seconds before firing `job.completed` on cache hits |
 | `APP_STORAGE_CLEANUP_AGE` | `1` (in `config.yaml`) | Hours before downloaded files are removed |
 | `APP_DOWNLOADS_JOB_TTL` | `1` (in `config.yaml`) | Hours to retain completed/failed/cancelled job records |
 | `APP_DOWNLOADS_MAX_CONCURRENT` | `5` | Parallel download limit |

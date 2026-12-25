@@ -96,7 +96,12 @@ def _create_cached_hit_job(
 
     if request.webhook_url:
         payload = build_job_webhook_payload(target_job, "job.completed")
-        webhook_service.schedule_delivery(request.webhook_url, "job.completed", payload)
+        webhook_service.schedule_delivery(
+            request.webhook_url,
+            "job.completed",
+            payload,
+            delay=webhook_service.cache_delay,
+        )
 
     return target_job
 
