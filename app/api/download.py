@@ -5,6 +5,9 @@ This module implements requirement 14: Download Endpoint.
 """
 
 import asyncio
+import contextlib
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, NoReturn, Optional
 
 import structlog
@@ -21,6 +24,7 @@ from app.providers.manager import ProviderManager
 from app.services.download_queue import PRIORITY_DOWNLOAD, DownloadQueue
 from app.services.download_worker import DownloadWorker
 from app.services.job_service import JobService
+from app.services.storage import get_storage_manager
 from app.services.webhook_service import (
     WebhookService,
     build_job_webhook_payload,
@@ -58,27 +62,78 @@ async def get_download_worker() -> DownloadWorker:
     raise NotImplementedError("Download worker dependency not configured")
 
 
-def _register_reused_job_webhook(
+def _create_cached_hit_job(
     reused_job: Job,
-    webhook_url: Optional[str],
+    request: DownloadRequest,
+    params: dict[str, Any],
+    job_service: JobService,
     webhook_service: WebhookService,
-) -> None:
-    """Trigger immediate webhook on cache hit or subscribe to in-flight job."""
-    if not webhook_url:
-        return
+) -> Job:
+    """Create and immediately complete a distinct job backed by a cached file."""
+    new_job = job_service.create_job(url=request.url, params=params)
+    file_path = reused_job.file_path or ""
+    file_size = reused_job.file_size or 0
+    completed = job_service.complete_job(
+        job_id=new_job.job_id,
+        file_path=file_path,
+        file_size=file_size,
+        duration=0.0,
+    )
+    if isinstance(completed, Job):
+        target_job = completed
+    else:
+        new_job.status = JobStatus.COMPLETED
+        new_job.file_path = file_path
+        new_job.file_size = file_size
+        new_job.duration = 0.0
+        new_job.progress = 100
+        new_job.completed_at = datetime.now(timezone.utc)
+        target_job = new_job
 
+    if file_path:
+        with contextlib.suppress(RuntimeError, OSError):
+            get_storage_manager().register_active_job(target_job.job_id, Path(file_path))
+
+    if request.webhook_url:
+        payload = build_job_webhook_payload(target_job, "job.completed")
+        webhook_service.schedule_delivery(request.webhook_url, "job.completed", payload)
+
+    return target_job
+
+
+def _create_follower_job(
+    reused_job: Job,
+    request: DownloadRequest,
+    params: dict[str, Any],
+    job_service: JobService,
+) -> Job:
+    """Create a distinct job linked to an already queued or running download."""
+    follower_params = {**params, "followed_job_id": reused_job.job_id}
+    follower_job = job_service.create_job(url=request.url, params=follower_params)
+    if reused_job.status == JobStatus.PROCESSING:
+        updated = job_service.start_processing(follower_job.job_id)
+        if isinstance(updated, Job):
+            follower_job = updated
+        else:
+            follower_job.status = JobStatus.PROCESSING
+
+    linked = reused_job.params.setdefault("linked_job_ids", [])
+    if isinstance(linked, list) and follower_job.job_id not in linked:
+        linked.append(follower_job.job_id)
+    return follower_job
+
+
+def _create_job_from_reused(
+    reused_job: Job,
+    request: DownloadRequest,
+    params: dict[str, Any],
+    job_service: JobService,
+    webhook_service: WebhookService,
+) -> Job:
+    """Create a new job with a distinct job_id from a cached or in-flight job."""
     if reused_job.status == JobStatus.COMPLETED:
-        payload = build_job_webhook_payload(reused_job, "job.completed")
-        webhook_service.schedule_delivery(webhook_url, "job.completed", payload)
-        return
-
-    primary = reused_job.params.get("webhook_url")
-    if not primary:
-        reused_job.params["webhook_url"] = webhook_url
-    elif primary != webhook_url:
-        extras = reused_job.params.setdefault("extra_webhook_urls", [])
-        if isinstance(extras, list) and webhook_url not in extras:
-            extras.append(webhook_url)
+        return _create_cached_hit_job(reused_job, request, params, job_service, webhook_service)
+    return _create_follower_job(reused_job, request, params, job_service)
 
 
 def _extract_provider_video_key(provider: Any, url: str) -> Optional[str]:
@@ -117,27 +172,28 @@ def _raise_for_failed_job(job: Job) -> NoReturn:
 
 
 async def _build_reused_job_response(
-    reused_job: Job,
+    target_job: Job,
+    source_job: Job,
     request: DownloadRequest,
     job_service: JobService,
     download_queue: DownloadQueue,
 ) -> Optional[JSONResponse]:
-    """Return HTTP response for a cached or in-flight reusable job."""
+    """Return HTTP response for a distinct job backed by cache or an active download."""
     if request.async_mode:
         queue_pos = (
-            download_queue.get_queue_position(reused_job.job_id)
-            if reused_job.status == JobStatus.PENDING
+            download_queue.get_queue_position(source_job.job_id)
+            if source_job.status == JobStatus.PENDING
             else None
         )
         msg = (
             "Cached download reused"
-            if reused_job.status == JobStatus.COMPLETED
+            if target_job.status == JobStatus.COMPLETED
             else "Active download job reused"
         )
         response = DownloadResponse(
-            job_id=reused_job.job_id,
-            status=reused_job.status.value,
-            created_at=reused_job.created_at.isoformat(),
+            job_id=target_job.job_id,
+            status=target_job.status.value,
+            created_at=target_job.created_at.isoformat(),
             queue_position=queue_pos,
             message=msg,
         )
@@ -147,10 +203,10 @@ async def _build_reused_job_response(
         )
 
     active = {JobStatus.PENDING, JobStatus.PROCESSING, JobStatus.RETRYING}
-    current: Optional[Job] = reused_job
+    current: Optional[Job] = target_job
     while current is not None and current.status in active:
         await asyncio.sleep(0.2)
-        current = job_service.get_job(reused_job.job_id)
+        current = job_service.get_job(target_job.job_id)
 
     if current is not None and current.status == JobStatus.COMPLETED:
         sync_resp = SyncDownloadResponse(
@@ -294,15 +350,18 @@ async def download_video(  # noqa: C901
             key_extractor=lambda u: _extract_provider_video_key(provider, u),
         )
         if isinstance(reused, Job):
-            _register_reused_job_webhook(reused, request.webhook_url, webhook_service)
+            target_job = _create_job_from_reused(
+                reused, request, params, job_service, webhook_service
+            )
             cached_response = await _build_reused_job_response(
-                reused, request, job_service, download_queue
+                target_job, reused, request, job_service, download_queue
             )
             if cached_response is not None:
                 logger.info(
                     "download_job_reused",
-                    job_id=reused.job_id,
-                    status=reused.status.value,
+                    job_id=target_job.job_id,
+                    source_job_id=reused.job_id,
+                    status=target_job.status.value,
                 )
                 return cached_response
 

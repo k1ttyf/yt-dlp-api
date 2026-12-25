@@ -177,8 +177,18 @@ class TestDownloadWorkflow:
         )
         assert second.status_code == 202
         second_data = second.json()
-        assert second_data["job_id"] == first_job_id
+        second_job_id = second_data["job_id"]
+        assert second_job_id != first_job_id
         assert second_data["status"] == "completed"
+
+        second_job_status = e2e_client.get(
+            f"/api/v1/jobs/{second_job_id}", headers=auth_headers
+        ).json()
+        assert second_job_status["status"] == "completed"
+        assert second_job_status["file_path"] == job_data["file_path"]
+
+        file_resp = e2e_client.get(f"/api/v1/jobs/{second_job_id}/file", headers=auth_headers)
+        assert file_resp.status_code == 200
 
     def test_audio_extraction_workflow(
         self, e2e_client: TestClient, auth_headers: dict, short_video_url: str

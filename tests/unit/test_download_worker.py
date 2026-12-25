@@ -484,3 +484,77 @@ class TestWorkerJobCancellation:
         cancelled = await worker.cancel_job(job.job_id)
         assert cancelled.status == JobStatus.CANCELLED
         assert queue.get_queue_size() == 0
+
+    @pytest.mark.asyncio
+    async def test_primary_job_completes_linked_followers_and_delivers_individual_webhooks(
+        self, monkeypatch
+    ):
+        """Completing a primary job completes linked follower jobs with their own webhook IDs."""
+        from app.models.job import JobStatus
+        from app.services.download_queue import DownloadQueue
+        from app.services.job_service import JobService
+        from app.services.webhook_service import WebhookService
+
+        job_service = JobService(job_ttl_hours=1)
+        queue = DownloadQueue(max_concurrent=2, max_queue_size=10)
+        storage = MagicMock()
+
+        provider = MagicMock()
+        provider.download = AsyncMock(
+            return_value=DownloadResult("/tmp/shared.mp4", 2048, 1.25, "22")
+        )
+        provider_manager = MagicMock()
+        provider_manager.get_provider_for_url.return_value = provider
+
+        wh_service = WebhookService(enabled=True, allowed_hosts=["hooks.example.com"])
+        deliver_mock = AsyncMock(return_value=True)
+        monkeypatch.setattr(wh_service, "deliver", deliver_mock)
+        monkeypatch.setattr("app.services.download_worker.get_webhook_service", lambda: wh_service)
+
+        worker = DownloadWorker(
+            provider_manager=provider_manager,
+            job_service=job_service,
+            download_queue=queue,
+            storage_manager=storage,
+        )
+
+        primary = job_service.create_job(
+            "https://www.youtube.com/watch?v=abc12345678",
+            params={"webhook_url": "https://hooks.example.com/primary"},
+        )
+        follower = job_service.create_job(
+            "https://www.youtube.com/watch?v=abc12345678",
+            params={
+                "followed_job_id": primary.job_id,
+                "webhook_url": "https://hooks.example.com/follower",
+            },
+        )
+        cancelled_follower = job_service.create_job(
+            "https://www.youtube.com/watch?v=abc12345678",
+            params={"followed_job_id": primary.job_id},
+        )
+        job_service.cancel_job(cancelled_follower.job_id)
+        primary.params["linked_job_ids"] = [follower.job_id, cancelled_follower.job_id]
+
+        await worker.process_single_job(primary.job_id)
+        await asyncio.sleep(0)
+
+        assert job_service.get_job_or_raise(primary.job_id).status == JobStatus.COMPLETED
+        updated_follower = job_service.get_job_or_raise(follower.job_id)
+        assert updated_follower.status == JobStatus.COMPLETED
+        assert updated_follower.file_path == "/tmp/shared.mp4"
+        assert job_service.get_job_or_raise(cancelled_follower.job_id).status == (
+            JobStatus.CANCELLED
+        )
+
+        registered_ids = [call.args[0] for call in storage.register_active_job.call_args_list]
+        assert registered_ids == [primary.job_id, follower.job_id]
+
+        assert deliver_mock.await_count == 2
+        payloads_by_url = {call.args[0]: call.args[2] for call in deliver_mock.await_args_list}
+        assert payloads_by_url["https://hooks.example.com/primary"]["job_id"] == primary.job_id
+        assert payloads_by_url["https://hooks.example.com/follower"]["job_id"] == follower.job_id
+        assert (
+            payloads_by_url["https://hooks.example.com/follower"]["download_url"]
+            == f"/api/v1/jobs/{follower.job_id}/file"
+        )

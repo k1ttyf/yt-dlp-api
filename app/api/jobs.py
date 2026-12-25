@@ -93,7 +93,9 @@ async def get_job_status(
     # Get queue position if job is pending
     queue_position = None
     if job.status == JobStatus.PENDING:
-        queue_position = download_queue.get_queue_position(job_id)
+        followed_id = job.params.get("followed_job_id")
+        lookup_id = followed_id if isinstance(followed_id, str) and followed_id else job_id
+        queue_position = download_queue.get_queue_position(lookup_id)
 
     response = JobStatusResponse(
         job_id=job.job_id,

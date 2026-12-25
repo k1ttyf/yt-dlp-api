@@ -10,7 +10,7 @@ FastAPI service for downloading videos, pulling metadata and engagement counts, 
 ## What it does
 
 - `GET /api/v1/jobs/{job_id}/file` streams finished files over HTTP. Video downloads default to H.264 + AAC in an MP4 container with `+faststart`, so files play without re-encoding in Telegram, iOS, QuickTime, and browsers.
-- Requests for the same video and format reuse cached files on disk (kept for 1 hour, refreshed on each hit) or attach to an active download instead of starting a second `yt-dlp` process.
+- Requests for the same video and format issue a new `job_id` while reusing cached files on disk (kept for 1 hour, refreshed on each hit) or linking to an active download instead of starting a second `yt-dlp` process.
 - `POST /api/v1/cancel` and `POST /api/v1/jobs/{job_id}/cancel` drop queued jobs or stop a running `yt-dlp` subprocess (`SIGTERM`, then `SIGKILL`).
 - `GET /api/v1/info` returns video metadata along with view, like, comment, and subscriber counts (plus optional formats and subtitles). `GET /api/v1/transcript` returns subtitles or auto-captions as JSON, plain text, SRT, or VTT without downloading media.
 - Optional HMAC-signed webhooks notify your service on `job.completed`, `job.failed`, and `job.cancelled` (including cache hits), restricted to an explicit host allowlist.
@@ -169,7 +169,7 @@ curl -X POST http://localhost:8000/api/v1/download \
   }'
 ```
 
-If the file is already cached on disk, the API skips `yt-dlp` and sends `job.completed` to `webhook_url` right away. If another job is already downloading the same video, the API attaches your `webhook_url` to that job and notifies you when it finishes.
+If the file is already cached on disk, the API returns a fresh `job_id` backed by the cached file, skips `yt-dlp`, and sends `job.completed` to `webhook_url` right away. If another job is already downloading the same video, the API returns a distinct `job_id` linked to that active download and notifies your `webhook_url` with your own `job_id` when it finishes.
 
 Failed deliveries (non-2xx responses or network errors) retry up to `max_retries` times (default `3`) with `1s`, `2s`, and `4s` backoff, without following redirects.
 

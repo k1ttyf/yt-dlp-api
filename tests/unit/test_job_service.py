@@ -499,6 +499,22 @@ class TestJobServiceCacheAndDeduplication:
         )
         assert reused is job
 
+        # Follower jobs must not be selected over the primary active job
+        follower = service.create_job(
+            url="https://www.youtube.com/watch?v=abc",
+            params={
+                "extract_audio": True,
+                "audio_format": "mp3",
+                "followed_job_id": job.job_id,
+            },
+        )
+        assert follower.job_id != job.job_id
+        reused_after_follower = service.find_reusable_job(
+            url="https://www.youtube.com/watch?v=abc",
+            params={"extract_audio": True, "audio_format": "mp3"},
+        )
+        assert reused_after_follower is job
+
         different = service.find_reusable_job(
             url="https://www.youtube.com/watch?v=abc",
             params={"extract_audio": False},

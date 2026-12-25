@@ -180,6 +180,7 @@ class DownloadWorker:
         try:
             # Update status to PROCESSING
             self.job_service.start_processing(job_id)
+            self._start_linked_jobs(job)
 
             # Get the appropriate provider for the URL
             provider = self.provider_manager.get_provider_for_url(job.url)
@@ -215,6 +216,7 @@ class DownloadWorker:
                 )
 
                 self._notify_webhook(job_id, "job.completed")
+                self._complete_linked_jobs(job, result)
 
         except asyncio.CancelledError:
             download_status = "cancelled"
@@ -233,10 +235,12 @@ class DownloadWorker:
                 error=str(e),
             )
             self._notify_webhook(job_id, "job.failed")
+            self._fail_linked_jobs(job, str(e))
 
         except Exception as e:
             # Unexpected error
-            self.job_service.fail_job(job_id, f"Unexpected error: {str(e)}")
+            error_msg = f"Unexpected error: {str(e)}"
+            self.job_service.fail_job(job_id, error_msg)
             logger.error(
                 "job_failed_unexpected_error",
                 job_id=job_id,
@@ -244,6 +248,7 @@ class DownloadWorker:
                 exc_info=True,
             )
             self._notify_webhook(job_id, "job.failed")
+            self._fail_linked_jobs(job, error_msg)
 
         finally:
             # Record metrics once in finally block (reduces duplication)
@@ -370,9 +375,10 @@ class DownloadWorker:
                 await self.download_queue.enqueue(job_id)
             except ValueError as queue_error:
                 # Queue is full, fail the job instead of leaving it in RETRYING
+                error_msg = f"Retry failed: queue full. Original error: {str(error)}"
                 self.job_service.fail_job(
                     job_id,
-                    f"Retry failed: queue full. Original error: {str(error)}",
+                    error_msg,
                 )
                 logger.error(
                     "job_retry_failed_queue_full",
@@ -382,13 +388,15 @@ class DownloadWorker:
                     original_error=str(error),
                 )
                 self._notify_webhook(job_id, "job.failed")
+                self._fail_linked_jobs(job, error_msg)
                 return
 
         else:
             # Max retries exceeded
+            error_msg = f"Max retries ({job.max_retries}) exceeded. Last error: {str(error)}"
             self.job_service.fail_job(
                 job_id,
-                f"Max retries ({job.max_retries}) exceeded. Last error: {str(error)}",
+                error_msg,
             )
 
             logger.error(
@@ -398,6 +406,56 @@ class DownloadWorker:
                 error=str(error),
             )
             self._notify_webhook(job_id, "job.failed")
+            self._fail_linked_jobs(job, error_msg)
+
+    @staticmethod
+    def _get_linked_job_ids(job: Optional[Job]) -> list[str]:
+        """Return follower job IDs linked to a primary job."""
+        if not job or not isinstance(job.params, dict):
+            return []
+        raw = job.params.get("linked_job_ids")
+        if not isinstance(raw, list):
+            return []
+        return [item for item in raw if isinstance(item, str) and item]
+
+    def _start_linked_jobs(self, job: Optional[Job]) -> None:
+        """Transition any pending linked follower jobs to processing."""
+        for linked_id in self._get_linked_job_ids(job):
+            linked = self.job_service.get_job(linked_id)
+            if linked is not None and linked.status in (JobStatus.PENDING, JobStatus.RETRYING):
+                self.job_service.start_processing(linked_id)
+
+    def _complete_linked_jobs(self, job: Optional[Job], result: DownloadResult) -> None:
+        """Complete all non-terminal follower jobs sharing the primary download."""
+        file_path = Path(result.file_path)
+        for linked_id in self._get_linked_job_ids(job):
+            linked = self.job_service.get_job(linked_id)
+            if linked is not None and not linked.is_terminal():
+                self.storage_manager.register_active_job(linked_id, file_path)
+                self.job_service.complete_job(
+                    job_id=linked_id,
+                    file_path=result.file_path,
+                    file_size=result.file_size,
+                    duration=result.duration,
+                )
+                self._notify_webhook(linked_id, "job.completed")
+
+    def _fail_linked_jobs(self, job: Optional[Job], error_message: str) -> None:
+        """Fail all non-terminal follower jobs when the primary download fails."""
+        for linked_id in self._get_linked_job_ids(job):
+            linked = self.job_service.get_job(linked_id)
+            if linked is not None and not linked.is_terminal():
+                self.job_service.fail_job(linked_id, error_message)
+                self._notify_webhook(linked_id, "job.failed")
+
+    def _cancel_linked_jobs(self, job: Optional[Job]) -> None:
+        """Cancel all non-terminal follower jobs when the primary download is cancelled."""
+        reason = "Cancelled because primary download was cancelled"
+        for linked_id in self._get_linked_job_ids(job):
+            linked = self.job_service.get_job(linked_id)
+            if linked is not None and not linked.is_terminal():
+                self.job_service.cancel_job(linked_id, reason=reason)
+                self._notify_webhook(linked_id, "job.cancelled")
 
     def _make_task_cleanup_callback(self, job_id: str) -> Callable[[asyncio.Task[Any]], None]:
         """Return a done callback that removes job_id from active task tracking."""
@@ -414,6 +472,7 @@ class DownloadWorker:
             self.job_service.cancel_job(job_id)
         logger.info("job_cancelled_during_processing", job_id=job_id)
         self._notify_webhook(job_id, "job.cancelled")
+        self._cancel_linked_jobs(current)
 
     async def cancel_job(self, job_id: str) -> Job:
         """Cancel a pending, retrying, or actively processing download job.
@@ -446,6 +505,7 @@ class DownloadWorker:
                 await running_task
         else:
             self._notify_webhook(job_id, "job.cancelled")
+            self._cancel_linked_jobs(cancelled_job)
 
         logger.info(
             "job_cancelled",

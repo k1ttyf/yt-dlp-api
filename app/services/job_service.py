@@ -477,7 +477,7 @@ class JobService:
             if job.status == JobStatus.COMPLETED and _refresh_completed_job_ttl(job):
                 return job
 
-            if job.status in active_statuses:
+            if job.status in active_statuses and not job.params.get("followed_job_id"):
                 return job
 
         return None

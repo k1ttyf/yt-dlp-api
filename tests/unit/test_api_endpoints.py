@@ -1454,12 +1454,20 @@ class TestDownloadWebhookParam:
         mock_download_queue: MagicMock,
         mock_download_worker: MagicMock,
     ) -> None:
-        """Cache hit on a completed job immediately schedules webhook delivery."""
+        """Cache hit issues a distinct job_id backed by the cached file and fires webhook."""
         from app.api import download as download_module
         from app.services.webhook_service import WebhookService
 
         cached_job = _make_job(JobStatus.COMPLETED)
+        cached_job.job_id = "original-cached-job"
+        cached_job.file_path = "/app/downloads/cached.mp4"
+        cached_job.file_size = 4096
+
+        new_job = _make_job(JobStatus.PENDING)
+        new_job.job_id = "distinct-cache-hit-job"
+
         mock_job_service.find_reusable_job.return_value = cached_job
+        mock_job_service.create_job.return_value = new_job
         mock_provider_manager.get_provider_for_url.return_value = MagicMock()
         _override_download_deps(
             app, mock_provider_manager, mock_job_service, mock_download_queue, mock_download_worker
@@ -1479,15 +1487,25 @@ class TestDownloadWebhookParam:
         )
 
         assert response.status_code == 202
-        assert response.json()["job_id"] == cached_job.job_id
-        mock_job_service.create_job.assert_not_called()
+        assert response.json()["job_id"] == "distinct-cache-hit-job"
+        assert response.json()["job_id"] != cached_job.job_id
+        assert response.json()["status"] == "completed"
+        mock_job_service.create_job.assert_called_once()
+        mock_job_service.complete_job.assert_called_once_with(
+            job_id="distinct-cache-hit-job",
+            file_path="/app/downloads/cached.mp4",
+            file_size=4096,
+            duration=0.0,
+        )
+        mock_download_queue.enqueue.assert_not_called()
         wh_service.deliver.assert_awaited_once()
         call_args = wh_service.deliver.call_args[0]
         assert call_args[0] == "https://hooks.example.com/cached"
         assert call_args[1] == "job.completed"
-        assert call_args[2]["download_url"] == f"/api/v1/jobs/{cached_job.job_id}/file"
+        assert call_args[2]["job_id"] == "distinct-cache-hit-job"
+        assert call_args[2]["download_url"] == "/api/v1/jobs/distinct-cache-hit-job/file"
 
-    def test_in_flight_job_subscribes_additional_webhook(
+    def test_in_flight_job_creates_linked_follower_job(
         self,
         app: FastAPI,
         mock_provider_manager: MagicMock,
@@ -1495,13 +1513,19 @@ class TestDownloadWebhookParam:
         mock_download_queue: MagicMock,
         mock_download_worker: MagicMock,
     ) -> None:
-        """Deduplicated in-flight job appends new webhook_url subscriber."""
+        """Deduplicated in-flight download creates a distinct linked follower job."""
         from app.api import download as download_module
         from app.services.webhook_service import WebhookService
 
         active_job = _make_job(JobStatus.PROCESSING)
+        active_job.job_id = "primary-active-job"
         active_job.params = {"webhook_url": "https://hooks.example.com/first"}
+
+        follower_job = _make_job(JobStatus.PENDING)
+        follower_job.job_id = "follower-job-2"
+
         mock_job_service.find_reusable_job.return_value = active_job
+        mock_job_service.create_job.return_value = follower_job
         mock_provider_manager.get_provider_for_url.return_value = MagicMock()
         _override_download_deps(
             app, mock_provider_manager, mock_job_service, mock_download_queue, mock_download_worker
@@ -1520,7 +1544,14 @@ class TestDownloadWebhookParam:
         )
 
         assert response.status_code == 202
-        assert active_job.params["extra_webhook_urls"] == ["https://hooks.example.com/second"]
+        assert response.json()["job_id"] == "follower-job-2"
+        assert response.json()["job_id"] != active_job.job_id
+        assert response.json()["status"] == "processing"
+        assert active_job.params["linked_job_ids"] == ["follower-job-2"]
+        created_params = mock_job_service.create_job.call_args.kwargs["params"]
+        assert created_params["followed_job_id"] == "primary-active-job"
+        assert created_params["webhook_url"] == "https://hooks.example.com/second"
+        mock_download_queue.enqueue.assert_not_called()
 
 
 class TestJobFileDownloadEndpoint:
