@@ -1438,3 +1438,83 @@ class TestDownloadWebhookParam:
         )
 
         assert response.status_code == 202
+
+
+class TestJobFileDownloadEndpoint:
+    """Tests for GET /api/v1/jobs/{job_id}/file."""
+
+    def test_download_completed_job_file(
+        self,
+        app: FastAPI,
+        mock_job_service: MagicMock,
+        tmp_path: pytest.TempPathFactory,
+    ) -> None:
+        """Completed job streams its file on disk."""
+        from pathlib import Path
+
+        video_file = Path(str(tmp_path)) / "video.mp4"
+        video_file.write_bytes(b"fake-mp4-bytes")
+
+        job = _make_job(JobStatus.COMPLETED)
+        job.file_path = str(video_file)
+        mock_job_service.get_job_or_raise.return_value = job
+        app.dependency_overrides[jobs.get_job_service] = lambda: mock_job_service
+
+        client = TestClient(app)
+        response = client.get("/api/v1/jobs/job-123/file")
+
+        assert response.status_code == 200
+        assert response.content == b"fake-mp4-bytes"
+        assert "video.mp4" in response.headers.get("content-disposition", "")
+
+    def test_download_job_file_not_found(
+        self,
+        app: FastAPI,
+        mock_job_service: MagicMock,
+    ) -> None:
+        """Unknown job_id returns 404 JOB_NOT_FOUND."""
+        from app.services.job_service import JobNotFoundError
+
+        mock_job_service.get_job_or_raise.side_effect = JobNotFoundError("missing")
+        app.dependency_overrides[jobs.get_job_service] = lambda: mock_job_service
+
+        client = TestClient(app)
+        response = client.get("/api/v1/jobs/missing/file")
+
+        assert response.status_code == 404
+        assert response.json()["detail"]["error_code"] == "JOB_NOT_FOUND"
+
+    def test_download_job_file_not_ready(
+        self,
+        app: FastAPI,
+        mock_job_service: MagicMock,
+    ) -> None:
+        """Pending job returns 404 FILE_NOT_READY."""
+        mock_job_service.get_job_or_raise.return_value = _make_job(JobStatus.PENDING)
+        app.dependency_overrides[jobs.get_job_service] = lambda: mock_job_service
+
+        client = TestClient(app)
+        response = client.get("/api/v1/jobs/job-123/file")
+
+        assert response.status_code == 404
+        assert response.json()["detail"]["error_code"] == "FILE_NOT_READY"
+
+    def test_download_job_file_missing_on_disk(
+        self,
+        app: FastAPI,
+        mock_job_service: MagicMock,
+        tmp_path: pytest.TempPathFactory,
+    ) -> None:
+        """Completed job whose file was cleaned up returns 404 FILE_NOT_FOUND."""
+        from pathlib import Path
+
+        job = _make_job(JobStatus.COMPLETED)
+        job.file_path = str(Path(str(tmp_path)) / "deleted.mp4")
+        mock_job_service.get_job_or_raise.return_value = job
+        app.dependency_overrides[jobs.get_job_service] = lambda: mock_job_service
+
+        client = TestClient(app)
+        response = client.get("/api/v1/jobs/job-123/file")
+
+        assert response.status_code == 404
+        assert response.json()["detail"]["error_code"] == "FILE_NOT_FOUND"

@@ -7,12 +7,12 @@ timeouts:
   metadata: 10  # seconds
   download: 300
   audio_conversion: 60
-  health_check: 10
+  health_check: 20
 
 storage:
   output_dir: "/app/downloads"
   cookie_dir: "/app/cookies"
-  cleanup_age: 24  # hours
+  cleanup_age: 1  # hours
   cleanup_threshold: 80  # disk usage percentage
   max_file_size: 524288000  # 500MB in bytes
 

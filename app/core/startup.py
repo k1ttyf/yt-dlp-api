@@ -521,6 +521,8 @@ class StartupValidator:
                     f.write("\n")
                 f.write("# Added by yt-dlp-api for JavaScript challenge resolution\n")
                 f.write("--js-runtimes node\n")
+                f.write("--remote-components ejs:github\n")
+                f.write("--force-ipv4\n")
 
             logger.info(
                 "ytdlp_runtime_configured",

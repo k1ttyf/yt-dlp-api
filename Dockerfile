@@ -56,10 +56,10 @@ WORKDIR /app
 
 # Install runtime dependencies:
 # - ffmpeg: Audio/video processing
-# - nodejs: JavaScript runtime for yt-dlp challenge resolution (>= 20)
+# - nodejs: JavaScript runtime for yt-dlp challenge resolution (>= 22)
 # - curl: Health check
 # - tini: PID 1 that reaps orphaned processes (see ENTRYPOINT)
-# Node.js 20+ from NodeSource
+# Node.js 22+ from NodeSource
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     curl \
@@ -68,7 +68,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     && mkdir -p /etc/apt/keyrings \
     && curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg \
-    && echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_20.x nodistro main" | tee /etc/apt/sources.list.d/nodesource.list \
+    && echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" | tee /etc/apt/sources.list.d/nodesource.list \
     && apt-get update \
     && apt-get install -y --no-install-recommends nodejs \
     && apt-get clean \
@@ -98,11 +98,11 @@ USER appuser
 
 # Health check configuration (Req 41)
 # Checks the /health endpoint every 30 seconds. The timeout sits above the
-# app's own YouTube probe (APP_TIMEOUTS_HEALTH_CHECK, default 10s), so a slow
+# app's own YouTube probe (APP_TIMEOUTS_HEALTH_CHECK, default 20s), so a slow
 # but healthy response is not a failure; curl's --max-time sits below it, so
 # curl exits by itself instead of being orphaned when Docker kills the shell.
-HEALTHCHECK --interval=30s --timeout=15s --start-period=10s --retries=3 \
-    CMD curl --fail --silent --show-error --max-time 12 http://localhost:${APP_SERVER_PORT}/health || exit 1
+HEALTHCHECK --interval=30s --timeout=25s --start-period=10s --retries=3 \
+    CMD curl --fail --silent --show-error --max-time 22 http://localhost:${APP_SERVER_PORT}/health || exit 1
 
 # Expose the API port (default 8000)
 EXPOSE 8000

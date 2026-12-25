@@ -459,6 +459,37 @@ class YouTubeProvider(VideoProvider):
         wanted = "transcript" if source == "any" else f"{source} transcript"
         raise TranscriptNotFoundError(f"No {wanted} available for language '{lang}'")
 
+    @staticmethod
+    def _build_format_args(format_id: Optional[str], extract_audio: bool) -> List[str]:
+        """Build format selection and MP4 remux arguments for yt-dlp."""
+        args: List[str] = []
+        if format_id:
+            if extract_audio or "+" in format_id or "/" in format_id:
+                args.extend(["-f", format_id])
+            else:
+                # Merge best audio when a single video-only DASH format is requested.
+                args.extend(
+                    ["-f", f"{format_id}+bestaudio[ext=m4a]/{format_id}+bestaudio/{format_id}"]
+                )
+        elif not extract_audio:
+            # Prefer H.264 + AAC in MP4 for compatibility with QuickTime/Telegram/iOS.
+            args.extend(["-f", "bestvideo[vcodec^=avc1]+bestaudio[ext=m4a]/best[ext=mp4]/best"])
+
+        if not extract_audio:
+            # Deliver an MP4 container with faststart (moov atom at the front)
+            # so files stream/play in Telegram, QuickTime, and browsers.
+            args.extend(
+                [
+                    "--merge-output-format",
+                    "mp4",
+                    "--remux-video",
+                    "mp4",
+                    "--postprocessor-args",
+                    "Merger+FFmpegVideoRemuxer:-movflags +faststart",
+                ]
+            )
+        return args
+
     async def download(  # noqa: C901
         self,
         url: str,
@@ -517,9 +548,8 @@ class YouTubeProvider(VideoProvider):
             "after_move:filepath",  # Print final file path
         ]
 
-        # Format selection
-        if format_id:
-            cmd.extend(["-f", format_id])
+        # Format selection and MP4 faststart remuxing for video downloads
+        cmd.extend(self._build_format_args(format_id=format_id, extract_audio=extract_audio))
 
         # Audio extraction
         if extract_audio:

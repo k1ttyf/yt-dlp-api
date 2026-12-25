@@ -23,6 +23,9 @@ services:
 
     # Restart policy (Req 42)
     restart: unless-stopped
+    pids_limit: 200
+    labels:
+      - autoheal=true
 
     # Port mappings (Req 42)
     ports:
@@ -63,8 +66,8 @@ services:
       # Downloaded files - persistent storage
       - ./downloads:/app/downloads
 
-      # Cookie files - read-only for security
-      - ./cookies:/app/cookies:ro
+      # Cookie files - writable for admin updates (executions use private temp copies)
+      - ./cookies:/app/cookies
 
       # Configuration file - read-only
       - ./config.yaml:/app/config.yaml:ro
@@ -99,6 +102,16 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+  autoheal:
+    image: willfarrell/autoheal
+    restart: unless-stopped
+    environment:
+      - AUTOHEAL_CONTAINER_LABEL=autoheal
+      - AUTOHEAL_INTERVAL=30
+      - AUTOHEAL_START_PERIOD=60
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
 
 # Network configuration (optional, uses default bridge network)
 networks:

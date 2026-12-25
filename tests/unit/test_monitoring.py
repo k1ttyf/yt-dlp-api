@@ -585,6 +585,31 @@ class TestYouTubeConnectivityCheck:
             assert result.details is not None
             assert "not found" in result.details.get("error", "").lower()
 
+    @pytest.mark.asyncio
+    async def test_connectivity_check_uses_cookie_when_configured(self, tmp_path: Any) -> None:
+        """Test YouTube connectivity probe passes a private cookie copy when configured."""
+        from app.api.health import _check_youtube_connectivity
+
+        cookie_file = tmp_path / "youtube.txt"
+        cookie_file.write_text("# Netscape HTTP Cookie File\n")
+        mock_cookie_service = MagicMock()
+        mock_cookie_service.get_cookie_path.return_value = str(cookie_file)
+
+        with (
+            patch("app.main.get_cookie_service", return_value=mock_cookie_service),
+            patch("asyncio.create_subprocess_exec") as mock_subprocess,
+        ):
+            mock_process = AsyncMock()
+            mock_process.returncode = 0
+            mock_process.communicate = AsyncMock(return_value=(b"jNQXAC9IVRw\n", b""))
+            mock_subprocess.return_value = mock_process
+
+            result = await _check_youtube_connectivity()
+
+            assert result.status == "healthy"
+            call_args = mock_subprocess.call_args[0]
+            assert "--cookies" in call_args
+
 
 class TestHealthCheckWithYouTube:
     """Tests for health check including YouTube connectivity."""

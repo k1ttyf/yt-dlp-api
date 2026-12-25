@@ -1,13 +1,16 @@
-"""Job status API endpoint.
+"""Job status and file download API endpoints.
 
 This module implements requirement 15: Job Status Tracking.
 - GET /api/v1/jobs/{job_id}
+- GET /api/v1/jobs/{job_id}/file
 """
 
+from pathlib import Path
 from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import FileResponse
 
 from app.api.schemas import JobStatusResponse
 from app.middleware.auth import require_api_key
@@ -107,3 +110,59 @@ async def get_job_status(
     )
 
     return response
+
+
+@router.get(
+    "/jobs/{job_id}/file",
+    dependencies=[Depends(require_api_key)],
+    responses={
+        200: {"description": "File download"},
+        404: {"description": "Job or file not found"},
+    },
+)
+async def download_job_file(
+    job_id: str,
+    job_service: JobService = Depends(get_job_service),  # noqa: B008
+) -> FileResponse:
+    """Download the resulting file for a completed job.
+
+    Args:
+        job_id: Job unique identifier.
+        job_service: Job service instance.
+
+    Returns:
+        Streaming file response for the completed download.
+
+    Raises:
+        HTTPException: If the job does not exist, is not completed, or the file
+            is no longer present on disk.
+    """
+    try:
+        job = job_service.get_job_or_raise(job_id)
+    except JobNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error_code": "JOB_NOT_FOUND", "message": f"Job not found: {job_id}"},
+        )
+
+    if job.status != JobStatus.COMPLETED or not job.file_path:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "error_code": "FILE_NOT_READY",
+                "message": "Job is not completed or file is missing",
+            },
+        )
+
+    resolved_path = Path(job.file_path).resolve()
+    if not resolved_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error_code": "FILE_NOT_FOUND", "message": "File no longer exists on disk"},
+        )
+
+    return FileResponse(
+        path=str(resolved_path),
+        filename=resolved_path.name,
+        media_type="application/octet-stream",
+    )

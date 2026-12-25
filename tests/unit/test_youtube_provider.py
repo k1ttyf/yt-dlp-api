@@ -599,6 +599,32 @@ class TestDownload:
             assert "137+140" in call_args
 
     @pytest.mark.asyncio
+    async def test_download_with_single_stream_format_merges_audio(self, youtube_provider):
+        """Test single video-only format ID requests audio merge fallback and MP4 faststart."""
+        with patch("asyncio.create_subprocess_exec") as mock_subprocess:
+            mock_process = AsyncMock()
+            mock_process.returncode = 0
+            stdout = b"/tmp/video.mp4"
+            mock_process.communicate = AsyncMock(return_value=(stdout, b""))
+            mock_subprocess.return_value = mock_process
+
+            with patch("pathlib.Path.stat") as mock_stat:
+                mock_stat.return_value = MagicMock(st_size=1024)
+
+                result = await youtube_provider.download(
+                    "https://youtube.com/watch?v=test", format_id="137"
+                )
+
+                assert result.format_id == "137"
+
+            call_args = mock_subprocess.call_args[0]
+            assert "-f" in call_args
+            assert "137+bestaudio[ext=m4a]/137+bestaudio/137" in call_args
+            assert "--merge-output-format" in call_args
+            assert "--remux-video" in call_args
+            assert "Merger+FFmpegVideoRemuxer:-movflags +faststart" in call_args
+
+    @pytest.mark.asyncio
     async def test_download_audio_extraction(self, youtube_provider):
         """Test audio-only download with extraction."""
         with patch("asyncio.create_subprocess_exec") as mock_subprocess:

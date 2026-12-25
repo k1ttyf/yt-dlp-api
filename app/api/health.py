@@ -20,6 +20,7 @@ from app import __version__
 from app.api.schemas import ComponentHealth, HealthResponse, LivenessResponse, ReadinessResponse
 from app.core.checks import check_ffmpeg, check_nodejs, check_ytdlp
 from app.core.config import ConfigService
+from app.utils.cookies import exec_cookie_copy
 
 
 def _is_test_mode() -> bool:
@@ -117,6 +118,29 @@ def _get_health_check_timeout() -> int:
     return _health_check_timeout
 
 
+def _build_youtube_probe_cmd(test_url: str) -> list[str]:
+    """Build the yt-dlp command for the YouTube connectivity probe."""
+    cmd = [
+        "yt-dlp",
+        "--simulate",
+        "--no-playlist",
+        "--skip-download",
+        "--print",
+        "id",
+    ]
+    try:
+        from app.main import get_cookie_service
+
+        cookie_path = get_cookie_service().get_cookie_path("youtube")
+        if cookie_path and os.path.isfile(cookie_path):
+            cmd.extend(["--cookies", cookie_path])
+    except RuntimeError:
+        pass
+
+    cmd.append(test_url)
+    return cmd
+
+
 async def _check_youtube_connectivity() -> ComponentHealth:
     """Check YouTube connectivity with a lightweight test.
 
@@ -136,18 +160,13 @@ async def _check_youtube_connectivity() -> ComponentHealth:
     test_url = f"https://www.youtube.com/watch?v={test_video_id}"
 
     try:
-        proc = await asyncio.create_subprocess_exec(
-            "yt-dlp",
-            "--simulate",
-            "--no-playlist",
-            "--skip-download",
-            "--print",
-            "id",
-            test_url,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=float(timeout))
+        with exec_cookie_copy(_build_youtube_probe_cmd(test_url)) as cmd:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=float(timeout))
 
         latency_ms = int((time.time() - start_time) * 1000)
 
