@@ -41,6 +41,15 @@ _start_time: float = time.time()
 # Lazily loaded so config (YAML + env) is read once, not on every /health call
 _health_check_timeout: int | None = None
 
+# Cached YouTube connectivity probe result: (expires_at_monotonic, ComponentHealth)
+_youtube_connectivity_cache: tuple[float, ComponentHealth] | None = None
+
+
+def reset_youtube_connectivity_cache() -> None:
+    """Clear the cached YouTube connectivity probe result."""
+    global _youtube_connectivity_cache
+    _youtube_connectivity_cache = None
+
 
 def reset_start_time() -> None:
     """Reset the start time (for testing)."""
@@ -118,6 +127,36 @@ def _get_health_check_timeout() -> int:
     return _health_check_timeout
 
 
+def _get_youtube_cache_ttl() -> int:
+    """Get cache TTL in seconds for YouTube connectivity probes."""
+    raw = os.environ.get("APP_HEALTH_YOUTUBE_CACHE_TTL")
+    if raw is not None:
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            return 1800
+    return 0 if _is_test_mode() else 1800
+
+
+def _get_cached_youtube_health(ttl: int) -> ComponentHealth | None:
+    """Return a cached YouTube connectivity status if still fresh."""
+    if ttl <= 0 or _youtube_connectivity_cache is None:
+        return None
+    expires_at, cached_health = _youtube_connectivity_cache
+    if time.monotonic() < expires_at:
+        return cached_health
+    return None
+
+
+def _store_youtube_health_cache(result: ComponentHealth, ttl: int) -> ComponentHealth:
+    """Cache the YouTube connectivity probe result and return it."""
+    global _youtube_connectivity_cache
+    if ttl > 0:
+        effective_ttl = ttl if result.status == "healthy" else min(ttl, 60)
+        _youtube_connectivity_cache = (time.monotonic() + effective_ttl, result)
+    return result
+
+
 def _build_youtube_probe_cmd(test_url: str) -> list[str]:
     """Build the yt-dlp command for the YouTube connectivity probe."""
     cmd = [
@@ -153,6 +192,11 @@ async def _check_youtube_connectivity() -> ComponentHealth:
 
     Timeout: `timeouts.health_check` seconds (APP_TIMEOUTS_HEALTH_CHECK).
     """
+    cache_ttl = _get_youtube_cache_ttl()
+    cached = _get_cached_youtube_health(cache_ttl)
+    if cached is not None:
+        return cached
+
     proc = None
     start_time = time.time()
     timeout = _get_health_check_timeout()
@@ -171,9 +215,9 @@ async def _check_youtube_connectivity() -> ComponentHealth:
         latency_ms = int((time.time() - start_time) * 1000)
 
         if proc.returncode == 0 and test_video_id.encode() in stdout:
-            return ComponentHealth(
-                status="healthy",
-                details={"latency_ms": latency_ms},
+            return _store_youtube_health_cache(
+                ComponentHealth(status="healthy", details={"latency_ms": latency_ms}),
+                cache_ttl,
             )
 
         # Log stderr server-side for debugging, don't expose to clients
@@ -184,17 +228,23 @@ async def _check_youtube_connectivity() -> ComponentHealth:
                 stderr=stderr.decode()[:500],
             )
 
-        return ComponentHealth(
-            status="unhealthy",
-            details={"error": "YouTube connectivity test failed"},
+        return _store_youtube_health_cache(
+            ComponentHealth(
+                status="unhealthy",
+                details={"error": "YouTube connectivity test failed"},
+            ),
+            cache_ttl,
         )
     except asyncio.TimeoutError:
         if proc:
             proc.kill()
             await proc.wait()
-        return ComponentHealth(
-            status="unhealthy",
-            details={"error": f"YouTube connectivity test timed out (>{timeout}s)"},
+        return _store_youtube_health_cache(
+            ComponentHealth(
+                status="unhealthy",
+                details={"error": f"YouTube connectivity test timed out (>{timeout}s)"},
+            ),
+            cache_ttl,
         )
     except FileNotFoundError:
         return ComponentHealth(

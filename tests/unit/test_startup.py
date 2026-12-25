@@ -784,6 +784,38 @@ class TestYtdlpConfigManagement:
         content = config_file.read_text()
         assert "--js-runtimes node" in content
 
+    def test_configures_bgutil_pot_provider_and_proxy_from_env(
+        self, validator: StartupValidator, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Test YTDLP_POT_PROVIDER_URL and YTDLP_PROXY are written safely to config."""
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / ".config"))
+        monkeypatch.setenv("YTDLP_POT_PROVIDER_URL", "http://bgutil-provider:4416")
+        monkeypatch.setenv("YTDLP_PROXY", "socks5://127.0.0.1:1080")
+
+        validator.configure_ytdlp_runtime()
+
+        config_file = tmp_path / ".config" / "yt-dlp" / "config"
+        content = config_file.read_text()
+        assert (
+            '--extractor-args "youtubepot-bgutilhttp:base_url=http://bgutil-provider:4416"'
+            in content
+        )
+        assert '--proxy "socks5://127.0.0.1:1080"' in content
+
+    def test_rejects_unsafe_whitespace_in_pot_provider_url(
+        self, validator: StartupValidator, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Test whitespace or newline injection in YTDLP_POT_PROVIDER_URL is ignored."""
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / ".config"))
+        monkeypatch.setenv("YTDLP_POT_PROVIDER_URL", "http://bgutil:4416\n--exec evil")
+
+        validator.configure_ytdlp_runtime()
+
+        config_file = tmp_path / ".config" / "yt-dlp" / "config"
+        content = config_file.read_text()
+        assert "youtubepot-bgutilhttp" not in content
+        assert "--exec" not in content
+
 
 # =============================================================================
 # Tests for dataclasses

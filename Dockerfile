@@ -97,12 +97,10 @@ COPY --chown=appuser:appuser requirements.txt /app/requirements.txt
 USER appuser
 
 # Health check configuration (Req 41)
-# Checks the /health endpoint every 30 seconds. The timeout sits above the
-# app's own YouTube probe (APP_TIMEOUTS_HEALTH_CHECK, default 20s), so a slow
-# but healthy response is not a failure; curl's --max-time sits below it, so
-# curl exits by itself instead of being orphaned when Docker kills the shell.
-HEALTHCHECK --interval=30s --timeout=25s --start-period=10s --retries=3 \
-    CMD curl --fail --silent --show-error --max-time 22 http://localhost:${APP_SERVER_PORT}/health || exit 1
+# Probes /liveness every 30 seconds so Docker and autoheal restart hung
+# containers without hitting YouTube 2,880 times/day and burning cookies.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl --fail --silent --show-error --max-time 4 http://localhost:${APP_SERVER_PORT}/liveness || exit 1
 
 # Expose the API port (default 8000)
 EXPOSE 8000

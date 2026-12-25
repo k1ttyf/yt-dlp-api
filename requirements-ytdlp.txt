@@ -14,3 +14,6 @@ curl_cffi==0.15.0
 # EJS challenge-solver scripts: required since YouTube signature/n-challenge
 # enforcement; the pip install of yt-dlp does not bundle them (BUG-004)
 yt-dlp-ejs==0.8.0
+# BotGuard Proof-of-Origin (PO) token plugin: pairs with the bgutil-provider
+# sidecar container to prevent datacenter bot-check blocks
+bgutil-ytdlp-pot-provider==2.0.2

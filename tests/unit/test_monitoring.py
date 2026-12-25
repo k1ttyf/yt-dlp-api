@@ -469,12 +469,14 @@ class TestYouTubeConnectivityCheck:
 
     @pytest.fixture(autouse=True)
     def reset_timeout_cache(self) -> Any:
-        """Clear the cached probe timeout so each test reloads config."""
+        """Clear cached probe timeout and connectivity cache for each test."""
         import app.api.health as health_module
 
         health_module._health_check_timeout = None
+        health_module.reset_youtube_connectivity_cache()
         yield
         health_module._health_check_timeout = None
+        health_module.reset_youtube_connectivity_cache()
 
     @pytest.mark.asyncio
     async def test_connectivity_check_success(self) -> None:
@@ -609,6 +611,31 @@ class TestYouTubeConnectivityCheck:
             assert result.status == "healthy"
             call_args = mock_subprocess.call_args[0]
             assert "--cookies" in call_args
+
+    @pytest.mark.asyncio
+    async def test_connectivity_check_caches_result_within_ttl(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Test repeated probes within TTL reuse cached status without spawning yt-dlp."""
+        from app.api.health import _check_youtube_connectivity, reset_youtube_connectivity_cache
+
+        monkeypatch.setenv("APP_HEALTH_YOUTUBE_CACHE_TTL", "600")
+
+        with patch("asyncio.create_subprocess_exec") as mock_subprocess:
+            mock_process = AsyncMock()
+            mock_process.returncode = 0
+            mock_process.communicate = AsyncMock(return_value=(b"jNQXAC9IVRw\n", b""))
+            mock_subprocess.return_value = mock_process
+
+            first = await _check_youtube_connectivity()
+            second = await _check_youtube_connectivity()
+            assert first.status == "healthy"
+            assert second.status == "healthy"
+            assert mock_subprocess.call_count == 1
+
+            reset_youtube_connectivity_cache()
+            await _check_youtube_connectivity()
+            assert mock_subprocess.call_count == 2
 
 
 class TestHealthCheckWithYouTube:

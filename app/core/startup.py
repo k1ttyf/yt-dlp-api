@@ -472,62 +472,65 @@ class StartupValidator:
             logger.error("youtube_cookie_read_error", path=cookie_path, error=str(e))
             return self._cookie_failure(f"Error reading cookie file: {e}")
 
+    @staticmethod
+    def _is_safe_config_token(value: str) -> bool:
+        """Return True if value has no whitespace or quotes that could inject flags."""
+        return bool(value) and not any(ch.isspace() or ch in ('"', "'") for ch in value)
+
+    def _collect_ytdlp_runtime_lines(self, existing_content: str) -> List[str]:
+        """Collect missing yt-dlp runtime directives to append to the config file."""
+        lines: List[str] = []
+
+        js_match = re.search(r"--js-runtimes\s+(\S+)", existing_content)
+        has_node = bool(js_match and "node" in js_match.group(1).split(","))
+        if not has_node:
+            lines.append("--js-runtimes node")
+
+        if "--remote-components" not in existing_content:
+            lines.append("--remote-components ejs:github")
+
+        if "--force-ipv4" not in existing_content:
+            lines.append("--force-ipv4")
+
+        pot_url = os.environ.get("YTDLP_POT_PROVIDER_URL", "").strip()
+        if self._is_safe_config_token(pot_url) and "youtubepot-bgutilhttp:" not in existing_content:
+            lines.append(f'--extractor-args "youtubepot-bgutilhttp:base_url={pot_url}"')
+
+        proxy_url = os.environ.get("YTDLP_PROXY", "").strip()
+        if self._is_safe_config_token(proxy_url) and "--proxy" not in existing_content:
+            lines.append(f'--proxy "{proxy_url}"')
+
+        return lines
+
     def configure_ytdlp_runtime(self) -> None:
-        """Configure yt-dlp to use Node.js runtime for JavaScript challenges.
+        """Configure yt-dlp runtime flags, PO token provider, and optional proxy.
 
         Creates or updates the yt-dlp configuration file to include
-        the --js-runtimes node flag (Req 21).
+        the --js-runtimes node flag (Req 21) and network hardening flags.
         """
-        # Determine config file location
         xdg_config = os.environ.get("XDG_CONFIG_HOME", "")
-        if xdg_config:
-            config_dir = Path(xdg_config) / "yt-dlp"
-        else:
-            config_dir = Path.home() / ".config" / "yt-dlp"
-
+        config_dir = (
+            Path(xdg_config) / "yt-dlp" if xdg_config else Path.home() / ".config" / "yt-dlp"
+        )
         config_file = config_dir / "config"
 
         try:
-            # Create directory if it doesn't exist
             config_dir.mkdir(parents=True, exist_ok=True)
+            existing_content = config_file.read_text() if config_file.exists() else ""
 
-            # Read existing config
-            existing_content = ""
-            if config_file.exists():
-                existing_content = config_file.read_text()
+            lines_to_add = self._collect_ytdlp_runtime_lines(existing_content)
+            if not lines_to_add:
+                logger.debug("ytdlp_runtime_already_configured", config_file=str(config_file))
+                return
 
-            # Check if --js-runtimes with node is already configured
-            # Parse existing config to check if node runtime is included
-            js_runtimes_match = re.search(r"--js-runtimes\s+(\S+)", existing_content)
-            if js_runtimes_match:
-                runtimes = js_runtimes_match.group(1).split(",")
-                if "node" in runtimes:
-                    logger.debug(
-                        "ytdlp_node_runtime_already_configured",
-                        config_file=str(config_file),
-                        runtimes=runtimes,
-                    )
-                    return
-                # Node not in existing runtimes - need to add it
-                logger.info(
-                    "ytdlp_adding_node_to_existing_runtimes",
-                    config_file=str(config_file),
-                    existing_runtimes=runtimes,
-                )
-
-            # Append the configuration
             with config_file.open("a") as f:
                 if existing_content and not existing_content.endswith("\n"):
                     f.write("\n")
                 f.write("# Added by yt-dlp-api for JavaScript challenge resolution\n")
-                f.write("--js-runtimes node\n")
-                f.write("--remote-components ejs:github\n")
-                f.write("--force-ipv4\n")
+                for line in lines_to_add:
+                    f.write(f"{line}\n")
 
-            logger.info(
-                "ytdlp_runtime_configured",
-                config_file=str(config_file),
-            )
+            logger.info("ytdlp_runtime_configured", config_file=str(config_file))
 
         except Exception as e:
             # Log warning but don't fail - the provider can still pass the flag manually

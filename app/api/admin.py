@@ -6,6 +6,7 @@ import structlog
 from fastapi import APIRouter, Depends, HTTPException, status  # type: ignore[import-not-found]
 from pydantic import BaseModel
 
+from app.api.health import reset_youtube_connectivity_cache
 from app.providers.exceptions import CookieError
 from app.services.cookie_service import CookieService
 
@@ -133,6 +134,7 @@ async def reload_cookie(
 
     try:
         result = await cookie_service.reload_cookie(provider)
+        reset_youtube_connectivity_cache()
 
         return CookieReloadResponse(**result)
 

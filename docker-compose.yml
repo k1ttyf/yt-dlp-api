@@ -24,6 +24,8 @@ services:
     # Restart policy (Req 42)
     restart: unless-stopped
     pids_limit: 200
+    depends_on:
+      - bgutil-provider
     labels:
       - autoheal=true
 
@@ -53,6 +55,8 @@ services:
       # Provider configuration
       - APP_YOUTUBE_ENABLED=true
       - APP_YOUTUBE_COOKIE_PATH=/app/cookies/youtube.txt
+      - YTDLP_POT_PROVIDER_URL=${YTDLP_POT_PROVIDER_URL:-http://bgutil-provider:4416}
+      - YTDLP_PROXY=${YTDLP_PROXY:-}
 
       # Degraded mode - set to true to start without valid cookies
       - APP_SECURITY_ALLOW_DEGRADED_START=${ALLOW_DEGRADED_START:-false}
@@ -97,6 +101,22 @@ services:
     #   - /app/logs
 
     # Logging configuration
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  bgutil-provider:
+    image: brainicism/bgutil-ytdlp-pot-provider:2.0.2
+    container_name: bgutil-provider
+    restart: unless-stopped
+    init: true
+    expose:
+      - "4416"
+    mem_limit: 256m
+    security_opt:
+      - no-new-privileges:true
     logging:
       driver: json-file
       options:
