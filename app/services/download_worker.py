@@ -23,7 +23,7 @@ from app.providers.manager import ProviderManager
 from app.services.download_queue import DownloadQueue, get_download_queue
 from app.services.job_service import JobService, get_job_service
 from app.services.storage import StorageManager, get_storage_manager
-from app.services.webhook_service import get_webhook_service
+from app.services.webhook_service import build_job_webhook_payload, get_webhook_service
 
 logger = structlog.get_logger(__name__)
 
@@ -246,8 +246,22 @@ class DownloadWorker:
             # Release the download slot
             await self.download_queue.release_slot(job_id)
 
+    @staticmethod
+    def _collect_webhook_urls(params: Optional[dict]) -> list[str]:
+        """Collect unique webhook URLs registered on a job."""
+        if not params:
+            return []
+        urls: list[str] = []
+        primary = params.get("webhook_url")
+        if isinstance(primary, str) and primary:
+            urls.append(primary)
+        for extra in params.get("extra_webhook_urls") or []:
+            if isinstance(extra, str) and extra and extra not in urls:
+                urls.append(extra)
+        return urls
+
     def _notify_webhook(self, job_id: str, event: str) -> None:
-        """Fire a webhook notification for a terminal job state.
+        """Fire webhook notifications for all subscribers on a terminal job.
 
         Delivery runs as a background task and never blocks or fails job
         processing.
@@ -260,29 +274,19 @@ class DownloadWorker:
         if not job:
             return
 
-        webhook_url = (job.params or {}).get("webhook_url")
-        if not webhook_url:
+        urls = self._collect_webhook_urls(job.params)
+        if not urls:
             return
 
         service = get_webhook_service()
         if not service.enabled:
             return
 
-        payload = {
-            "event": event,
-            "job_id": job.job_id,
-            "url": job.url,
-            "status": job.status.value,
-            "file_path": job.file_path,
-            "file_size": job.file_size,
-            "duration": job.duration,
-            "error_message": job.error_message,
-            "completed_at": job.completed_at.isoformat() if job.completed_at else None,
-        }
-
-        task = asyncio.create_task(service.deliver(webhook_url, event, payload))
-        self._webhook_tasks.add(task)
-        task.add_done_callback(self._webhook_tasks.discard)
+        payload = build_job_webhook_payload(job, event)
+        for webhook_url in urls:
+            task = asyncio.create_task(service.deliver(webhook_url, event, payload))
+            self._webhook_tasks.add(task)
+            task.add_done_callback(self._webhook_tasks.discard)
 
     async def _execute_download(
         self,

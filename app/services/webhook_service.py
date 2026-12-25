@@ -64,6 +64,7 @@ class WebhookService:
         self.secret = secret
         self.timeout = timeout
         self.max_retries = max_retries
+        self._delivery_tasks: set[asyncio.Task[bool]] = set()
 
     def validate_url(self, webhook_url: str) -> WebhookValidationResult:
         """Validate a webhook URL against the configuration.
@@ -169,6 +170,55 @@ class WebhookService:
         logger.error("webhook_delivery_failed", webhook_event=event, attempts=self.max_retries)
         MetricsCollector.record_webhook_delivery(event=event, status="failed")
         return False
+
+    def schedule_delivery(
+        self,
+        webhook_url: str,
+        event: str,
+        payload: Dict[str, Any],
+    ) -> None:
+        """Schedule a fire-and-forget webhook delivery on the running event loop.
+
+        Args:
+            webhook_url: Validated destination URL.
+            event: Event name (e.g. "job.completed", "job.failed").
+            payload: JSON-serializable notification body.
+        """
+        if not self.enabled or not webhook_url:
+            return
+        task = asyncio.create_task(self.deliver(webhook_url, event, payload))
+        self._delivery_tasks.add(task)
+        task.add_done_callback(self._delivery_tasks.discard)
+
+
+def build_job_webhook_payload(job: Any, event: str) -> Dict[str, Any]:
+    """Build the standard JSON payload for a job webhook notification.
+
+    Args:
+        job: Job instance in a terminal state.
+        event: Event name ("job.completed" or "job.failed").
+
+    Returns:
+        Dictionary payload for webhook delivery.
+    """
+    download_url = (
+        f"/api/v1/jobs/{job.job_id}/file"
+        if event == "job.completed" and getattr(job, "file_path", None)
+        else None
+    )
+    completed_at = getattr(job, "completed_at", None)
+    return {
+        "event": event,
+        "job_id": job.job_id,
+        "url": job.url,
+        "status": job.status.value,
+        "file_path": job.file_path,
+        "file_size": job.file_size,
+        "download_url": download_url,
+        "duration": job.duration,
+        "error_message": job.error_message,
+        "completed_at": completed_at.isoformat() if completed_at else None,
+    }
 
 
 # Global webhook service instance

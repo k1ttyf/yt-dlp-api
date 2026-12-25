@@ -1439,6 +1439,82 @@ class TestDownloadWebhookParam:
 
         assert response.status_code == 202
 
+    def test_cached_job_immediately_fires_webhook(
+        self,
+        app: FastAPI,
+        mock_provider_manager: MagicMock,
+        mock_job_service: MagicMock,
+        mock_download_queue: MagicMock,
+        mock_download_worker: MagicMock,
+    ) -> None:
+        """Cache hit on a completed job immediately schedules webhook delivery."""
+        from app.api import download as download_module
+        from app.services.webhook_service import WebhookService
+
+        cached_job = _make_job(JobStatus.COMPLETED)
+        mock_job_service.find_reusable_job.return_value = cached_job
+        mock_provider_manager.get_provider_for_url.return_value = MagicMock()
+        _override_download_deps(
+            app, mock_provider_manager, mock_job_service, mock_download_queue, mock_download_worker
+        )
+
+        wh_service = WebhookService(enabled=True, allowed_hosts=["hooks.example.com"])
+        wh_service.deliver = AsyncMock(return_value=True)  # type: ignore[method-assign]
+        app.dependency_overrides[download_module.get_webhook_service] = lambda: wh_service
+
+        response = self._post(
+            app,
+            {
+                "url": "https://www.youtube.com/watch?v=abc123",
+                "async": True,
+                "webhook_url": "https://hooks.example.com/cached",
+            },
+        )
+
+        assert response.status_code == 202
+        assert response.json()["job_id"] == cached_job.job_id
+        mock_job_service.create_job.assert_not_called()
+        wh_service.deliver.assert_awaited_once()
+        call_args = wh_service.deliver.call_args[0]
+        assert call_args[0] == "https://hooks.example.com/cached"
+        assert call_args[1] == "job.completed"
+        assert call_args[2]["download_url"] == f"/api/v1/jobs/{cached_job.job_id}/file"
+
+    def test_in_flight_job_subscribes_additional_webhook(
+        self,
+        app: FastAPI,
+        mock_provider_manager: MagicMock,
+        mock_job_service: MagicMock,
+        mock_download_queue: MagicMock,
+        mock_download_worker: MagicMock,
+    ) -> None:
+        """Deduplicated in-flight job appends new webhook_url subscriber."""
+        from app.api import download as download_module
+        from app.services.webhook_service import WebhookService
+
+        active_job = _make_job(JobStatus.PROCESSING)
+        active_job.params = {"webhook_url": "https://hooks.example.com/first"}
+        mock_job_service.find_reusable_job.return_value = active_job
+        mock_provider_manager.get_provider_for_url.return_value = MagicMock()
+        _override_download_deps(
+            app, mock_provider_manager, mock_job_service, mock_download_queue, mock_download_worker
+        )
+        app.dependency_overrides[download_module.get_webhook_service] = lambda: WebhookService(
+            enabled=True, allowed_hosts=["hooks.example.com"]
+        )
+
+        response = self._post(
+            app,
+            {
+                "url": "https://www.youtube.com/watch?v=abc123",
+                "async": True,
+                "webhook_url": "https://hooks.example.com/second",
+            },
+        )
+
+        assert response.status_code == 202
+        assert active_job.params["extra_webhook_urls"] == ["https://hooks.example.com/second"]
+
 
 class TestJobFileDownloadEndpoint:
     """Tests for GET /api/v1/jobs/{job_id}/file."""

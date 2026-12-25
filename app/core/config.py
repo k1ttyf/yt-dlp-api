@@ -1,11 +1,13 @@
 """Configuration management with YAML and environment variable support"""
 
+import json
 import os
-from typing import Any, Dict, List, Optional, Tuple, Type
+from typing import Annotated, Any, Dict, List, Optional, Tuple, Type
+from urllib.parse import urlparse
 
 import yaml
-from pydantic import Field, field_validator
-from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
+from pydantic import AliasChoices, Field, field_validator
+from pydantic_settings import BaseSettings, NoDecode, PydanticBaseSettingsSource, SettingsConfigDict
 
 
 class BaseConfigSection(BaseSettings):
@@ -165,6 +167,39 @@ class TestingConfig(BaseConfigSection):
     model_config = SettingsConfigDict(env_prefix="APP_TESTING_")
 
 
+def _normalize_host_entry(raw_host: str) -> str:
+    """Extract a clean hostname from a host or URL entry."""
+    cleaned = raw_host.strip()
+    if "://" in cleaned:
+        parsed = urlparse(cleaned)
+        if parsed.hostname:
+            return parsed.hostname
+    return cleaned
+
+
+def _parse_allowed_hosts_value(value: Any) -> List[str]:
+    """Parse webhook allowed_hosts from a list, JSON array, or comma-separated string."""
+    if value is None:
+        return []
+    if isinstance(value, list):
+        items = [str(item) for item in value]
+    elif isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return []
+        if stripped.startswith("["):
+            loaded = json.loads(stripped)
+            if not isinstance(loaded, list):
+                raise ValueError("allowed_hosts JSON value must be a list")
+            items = [str(item) for item in loaded]
+        else:
+            items = stripped.split(",")
+    else:
+        raise ValueError("allowed_hosts must be a list or string")
+
+    return [host for entry in items if (host := _normalize_host_entry(entry))]
+
+
 class WebhooksConfig(BaseConfigSection):
     """Job completion webhook configuration.
 
@@ -173,13 +208,36 @@ class WebhooksConfig(BaseConfigSection):
     an empty allowlist rejects every webhook).
     """
 
-    enabled: bool = False
-    allowed_hosts: List[str] = Field(default_factory=list)
-    secret: Optional[str] = None  # HMAC-SHA256 signing key for deliveries
+    enabled: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("APP_WEBHOOKS_ENABLED", "WEBHOOKS_ENABLED"),
+    )
+    allowed_hosts: Annotated[List[str], NoDecode] = Field(
+        default_factory=list,
+        validation_alias=AliasChoices("APP_WEBHOOKS_ALLOWED_HOSTS", "WEBHOOKS_ALLOWED_HOSTS"),
+    )
+    secret: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("APP_WEBHOOKS_SECRET", "WEBHOOKS_SECRET"),
+    )
     timeout: float = 5.0  # seconds per delivery attempt
     max_retries: int = 3
 
-    model_config = SettingsConfigDict(env_prefix="APP_WEBHOOKS_")
+    model_config = SettingsConfigDict(env_prefix="APP_WEBHOOKS_", populate_by_name=True)
+
+    @field_validator("allowed_hosts", mode="before")
+    @classmethod
+    def parse_allowed_hosts(cls, v: Any) -> List[str]:
+        """Support YAML lists, JSON arrays, and comma-separated hostnames."""
+        return _parse_allowed_hosts_value(v)
+
+    @field_validator("secret", mode="before")
+    @classmethod
+    def normalize_secret(cls, v: Optional[str]) -> Optional[str]:
+        """Treat blank secret strings as unset."""
+        if isinstance(v, str) and not v.strip():
+            return None
+        return v
 
 
 class Config(BaseSettings):

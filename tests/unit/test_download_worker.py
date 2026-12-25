@@ -392,3 +392,23 @@ class TestWebhookNotifications:
 
         webhook_service.deliver.assert_awaited_once()
         assert webhook_service.deliver.call_args[0][1] == "job.failed"
+
+    @pytest.mark.asyncio
+    async def test_completed_job_notifies_all_extra_webhook_subscribers(
+        self, worker, services, mock_job, webhook_service
+    ):
+        """Deduplicated job delivers terminal notification to primary and extra webhooks."""
+        mock_job.params["webhook_url"] = "https://hooks.example.com/one"
+        mock_job.params["extra_webhook_urls"] = ["https://hooks.example.com/two"]
+        mock_job.job_id = "job-1"
+        mock_job.status.value = "completed"
+
+        await worker.process_single_job("job-1")
+        await asyncio.sleep(0)
+
+        assert webhook_service.deliver.await_count == 2
+        delivered_urls = [c.args[0] for c in webhook_service.deliver.await_args_list]
+        assert delivered_urls == [
+            "https://hooks.example.com/one",
+            "https://hooks.example.com/two",
+        ]

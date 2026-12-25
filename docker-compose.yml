@@ -65,6 +65,14 @@ services:
       - APP_MONITORING_METRICS_ENABLED=${METRICS_ENABLED:-true}
       - APP_MONITORING_METRICS_PORT=9090
 
+      # Webhooks (optional: set WEBHOOKS_* in .env or configure in config.yaml)
+      - WEBHOOKS_ENABLED
+      - WEBHOOKS_ALLOWED_HOSTS
+      - WEBHOOKS_SECRET
+      - APP_WEBHOOKS_ENABLED
+      - APP_WEBHOOKS_ALLOWED_HOSTS
+      - APP_WEBHOOKS_SECRET
+
     # Volume mounts (Req 42)
     volumes:
       # Downloaded files - persistent storage

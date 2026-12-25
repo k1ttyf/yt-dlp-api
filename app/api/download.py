@@ -21,7 +21,11 @@ from app.providers.manager import ProviderManager
 from app.services.download_queue import PRIORITY_DOWNLOAD, DownloadQueue
 from app.services.download_worker import DownloadWorker
 from app.services.job_service import JobService
-from app.services.webhook_service import WebhookService, get_webhook_service
+from app.services.webhook_service import (
+    WebhookService,
+    build_job_webhook_payload,
+    get_webhook_service,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -52,6 +56,29 @@ async def get_download_queue() -> DownloadQueue:
 async def get_download_worker() -> DownloadWorker:
     """Get download worker instance."""
     raise NotImplementedError("Download worker dependency not configured")
+
+
+def _register_reused_job_webhook(
+    reused_job: Job,
+    webhook_url: Optional[str],
+    webhook_service: WebhookService,
+) -> None:
+    """Trigger immediate webhook on cache hit or subscribe to in-flight job."""
+    if not webhook_url:
+        return
+
+    if reused_job.status == JobStatus.COMPLETED:
+        payload = build_job_webhook_payload(reused_job, "job.completed")
+        webhook_service.schedule_delivery(webhook_url, "job.completed", payload)
+        return
+
+    primary = reused_job.params.get("webhook_url")
+    if not primary:
+        reused_job.params["webhook_url"] = webhook_url
+    elif primary != webhook_url:
+        extras = reused_job.params.setdefault("extra_webhook_urls", [])
+        if isinstance(extras, list) and webhook_url not in extras:
+            extras.append(webhook_url)
 
 
 def _extract_provider_video_key(provider: Any, url: str) -> Optional[str]:
@@ -248,15 +275,15 @@ async def download_video(  # noqa: C901
         "webhook_url": request.webhook_url,
     }
 
-    # Reuse cached completed file or deduplicate in-flight download when no
-    # per-request webhook delivery is requested
-    if not request.webhook_url and hasattr(job_service, "find_reusable_job"):
+    # Reuse cached completed file or deduplicate in-flight download
+    if hasattr(job_service, "find_reusable_job"):
         reused = job_service.find_reusable_job(
             url=request.url,
             params=params,
             key_extractor=lambda u: _extract_provider_video_key(provider, u),
         )
         if isinstance(reused, Job):
+            _register_reused_job_webhook(reused, request.webhook_url, webhook_service)
             cached_response = await _build_reused_job_response(
                 reused, request, job_service, download_queue
             )

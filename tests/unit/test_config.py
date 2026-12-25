@@ -165,3 +165,37 @@ class TestConfigService:
 
         with pytest.raises(ValueError, match="Configuration not loaded"):
             service.validate()
+
+    def test_webhooks_config_supports_short_env_and_comma_hosts(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Test WebhooksConfig parses WEBHOOKS_* env vars and comma-separated hosts."""
+        from app.core.config import WebhooksConfig
+
+        monkeypatch.setenv("WEBHOOKS_ENABLED", "true")
+        monkeypatch.setenv(
+            "WEBHOOKS_ALLOWED_HOSTS",
+            "bot.example.com, https://hooks.example.com:8443/callback",
+        )
+        monkeypatch.setenv("WEBHOOKS_SECRET", "   ")
+
+        cfg = WebhooksConfig()
+
+        assert cfg.enabled is True
+        assert cfg.allowed_hosts == ["bot.example.com", "hooks.example.com"]
+        assert cfg.secret is None
+
+    def test_webhooks_config_supports_json_array_and_yaml_kwargs(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Test WebhooksConfig accepts JSON arrays from env and list kwargs from YAML."""
+        from app.core.config import WebhooksConfig
+
+        yaml_cfg = WebhooksConfig(enabled=True, allowed_hosts=["yaml.example.com"], secret="s1")
+        assert yaml_cfg.enabled is True
+        assert yaml_cfg.allowed_hosts == ["yaml.example.com"]
+        assert yaml_cfg.secret == "s1"
+
+        monkeypatch.setenv("APP_WEBHOOKS_ALLOWED_HOSTS", '["a.example.com", "b.example.com"]')
+        env_cfg = WebhooksConfig()
+        assert env_cfg.allowed_hosts == ["a.example.com", "b.example.com"]
