@@ -1671,3 +1671,78 @@ class TestGetTranscript:
             await youtube_provider.get_transcript("https://youtube.com/watch?v=dQw4w9WgXcQ")
 
         mock_cookie_service.validate_cookie.assert_awaited_once_with("youtube")
+
+
+class TestGetStats:
+    """Tests for YouTube video engagement statistics extraction."""
+
+    @pytest.mark.asyncio
+    async def test_get_stats_counters_only(self, youtube_provider):
+        """Fast stats mode extracts views, likes, comments, and subscribers without --write-comments."""
+        payload = {
+            "id": "dQw4w9WgXcQ",
+            "title": "Never Gonna Give You Up",
+            "uploader": "Rick Astley",
+            "upload_date": "20091025",
+            "duration": 212,
+            "view_count": 1500000000,
+            "like_count": 15000000,
+            "comment_count": 2300000,
+            "channel_follower_count": 3500000,
+        }
+        with patch("asyncio.create_subprocess_exec") as mock_subprocess:
+            mock_process = AsyncMock()
+            mock_process.returncode = 0
+            mock_process.communicate = AsyncMock(return_value=(json.dumps(payload).encode(), b""))
+            mock_subprocess.return_value = mock_process
+
+            stats = await youtube_provider.get_stats("https://youtube.com/watch?v=dQw4w9WgXcQ")
+
+            assert stats["view_count"] == 1500000000
+            assert stats["like_count"] == 15000000
+            assert stats["comment_count"] == 2300000
+            assert stats["channel_follower_count"] == 3500000
+            assert stats["comments"] is None
+            assert "--write-comments" not in mock_subprocess.call_args[0]
+
+    @pytest.mark.asyncio
+    async def test_get_stats_with_top_comments(self, youtube_provider):
+        """include_comments=True passes bounded max_comments and parses comment items."""
+        payload = {
+            "id": "dQw4w9WgXcQ",
+            "title": "Never Gonna Give You Up",
+            "uploader": "Rick Astley",
+            "upload_date": "20091025",
+            "duration": 212,
+            "view_count": 1500000000,
+            "like_count": 15000000,
+            "comment_count": 2300000,
+            "comments": [
+                {
+                    "id": "c1",
+                    "author": "@alice",
+                    "text": "Legendary song",
+                    "like_count": 123,
+                    "timestamp": 1700000000,
+                    "is_pinned": True,
+                }
+            ],
+        }
+        with patch("asyncio.create_subprocess_exec") as mock_subprocess:
+            mock_process = AsyncMock()
+            mock_process.returncode = 0
+            mock_process.communicate = AsyncMock(return_value=(json.dumps(payload).encode(), b""))
+            mock_subprocess.return_value = mock_process
+
+            stats = await youtube_provider.get_stats(
+                "https://youtube.com/watch?v=dQw4w9WgXcQ",
+                include_comments=True,
+                max_comments=10,
+            )
+
+            call_args = mock_subprocess.call_args[0]
+            assert "--write-comments" in call_args
+            assert "youtube:max_comments=10,10,0,0;comment_sort=top" in call_args
+            assert len(stats["comments"]) == 1
+            assert stats["comments"][0]["author"] == "@alice"
+            assert stats["comments"][0]["is_pinned"] is True

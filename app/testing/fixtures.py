@@ -19,6 +19,18 @@ RICK_ASTLEY_VIDEO: Dict[str, Any] = {
     "upload_date": "20091025",
     "view_count": 1500000000,
     "like_count": 15000000,
+    "comment_count": 2300000,
+    "channel_follower_count": 3500000,
+    "comments": [
+        {
+            "id": "c1",
+            "author": "@musicfan",
+            "text": "Still a classic!",
+            "like_count": 5000,
+            "timestamp": 1700000000,
+            "is_pinned": False,
+        }
+    ],
     "thumbnail": "https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg",
     "description": (
         "The official music video for Never Gonna Give You Up by Rick Astley.\n\n"
@@ -94,6 +106,8 @@ ME_AT_ZOO_VIDEO: Dict[str, Any] = {
     "upload_date": "20050423",
     "view_count": 300000000,
     "like_count": 12000000,
+    "comment_count": 11000000,
+    "channel_follower_count": 4500000,
     "thumbnail": "https://i.ytimg.com/vi/jNQXAC9IVRw/maxresdefault.jpg",
     "description": "The first video on YouTube. Maybe it's time to go back to the zoo?",
     "webpage_url": "https://www.youtube.com/watch?v=jNQXAC9IVRw",
@@ -141,6 +155,8 @@ GENERIC_DEMO_VIDEO: Dict[str, Any] = {
     "upload_date": "20240101",
     "view_count": 1000,
     "like_count": 100,
+    "comment_count": 25,
+    "channel_follower_count": 500,
     "thumbnail": "https://example.com/thumbnail.jpg",
     "description": "This is a demo video for testing purposes.",
     "webpage_url": "https://www.youtube.com/watch?v=DEMO_VIDEO",

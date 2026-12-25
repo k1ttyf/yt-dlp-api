@@ -1669,3 +1669,90 @@ class TestJobCancelEndpoints:
 
         assert response.status_code == 409
         assert response.json()["detail"]["error_code"] == "JOB_NOT_CANCELLABLE"
+
+
+class TestVideoStatsEndpoint:
+    """Tests for GET /api/v1/stats."""
+
+    def test_get_video_stats_success(
+        self,
+        app: FastAPI,
+        mock_provider_manager: MagicMock,
+    ) -> None:
+        """GET /api/v1/stats returns views, likes, and comment count."""
+        mock_provider = MagicMock()
+        mock_provider.get_stats = AsyncMock(
+            return_value={
+                "video_id": "dQw4w9WgXcQ",
+                "title": "Never Gonna Give You Up",
+                "author": "Rick Astley",
+                "upload_date": "20091025",
+                "duration": 212,
+                "view_count": 1500000000,
+                "like_count": 15000000,
+                "comment_count": 2300000,
+                "channel_follower_count": 3500000,
+                "comments": None,
+            }
+        )
+        mock_provider_manager.get_provider_for_url.return_value = mock_provider
+        app.dependency_overrides[video.get_provider_manager] = lambda: mock_provider_manager
+
+        client = TestClient(app)
+        response = client.get("/api/v1/stats?url=https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["view_count"] == 1500000000
+        assert data["like_count"] == 15000000
+        assert data["comment_count"] == 2300000
+        assert data["channel_follower_count"] == 3500000
+        assert data["comments"] is None
+
+    def test_get_video_stats_with_comments(
+        self,
+        app: FastAPI,
+        mock_provider_manager: MagicMock,
+    ) -> None:
+        """GET /api/v1/stats?include_comments=true returns top comment list."""
+        mock_provider = MagicMock()
+        mock_provider.get_stats = AsyncMock(
+            return_value={
+                "video_id": "dQw4w9WgXcQ",
+                "title": "Never Gonna Give You Up",
+                "author": "Rick Astley",
+                "upload_date": "20091025",
+                "duration": 212,
+                "view_count": 1500000000,
+                "like_count": 15000000,
+                "comment_count": 2300000,
+                "channel_follower_count": 3500000,
+                "comments": [
+                    {
+                        "id": "c1",
+                        "author": "@viewer",
+                        "text": "Awesome!",
+                        "like_count": 50,
+                        "timestamp": 1700000000,
+                        "is_pinned": False,
+                    }
+                ],
+            }
+        )
+        mock_provider_manager.get_provider_for_url.return_value = mock_provider
+        app.dependency_overrides[video.get_provider_manager] = lambda: mock_provider_manager
+
+        client = TestClient(app)
+        response = client.get(
+            "/api/v1/stats?url=https://www.youtube.com/watch?v=dQw4w9WgXcQ&include_comments=true&max_comments=5"
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data["comments"]) == 1
+        assert data["comments"][0]["text"] == "Awesome!"
+        mock_provider.get_stats.assert_awaited_once_with(
+            url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            include_comments=True,
+            max_comments=5,
+        )
