@@ -31,8 +31,8 @@ from app.providers.youtube import YouTubeProvider
 from app.services.cookie_service import CookieService
 from app.services.download_queue import configure_download_queue, get_download_queue
 from app.services.download_worker import configure_download_worker, get_download_worker
-from app.services.job_service import configure_job_service, get_job_service
-from app.services.storage import configure_storage
+from app.services.job_service import JobService, configure_job_service, get_job_service
+from app.services.storage import StorageManager, configure_storage
 from app.services.webhook_service import configure_webhook_service
 
 logger = structlog.get_logger(__name__)
@@ -85,6 +85,21 @@ def get_cookie_service() -> CookieService:
     if _cookie_service is None:
         raise RuntimeError("Cookie service not configured")
     return _cookie_service
+
+
+async def _maintenance_scheduler(
+    job_service: JobService,
+    storage: StorageManager,
+    interval: float = 600.0,
+) -> None:
+    """Periodically expire old jobs and remove files past retention age."""
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            job_service.cleanup_expired_jobs()
+            storage.cleanup_old_files()
+        except Exception as e:
+            logger.error("maintenance_cleanup_error", error=str(e), exc_info=True)
 
 
 @asynccontextmanager
@@ -223,10 +238,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     await worker.start()
     logger.info("Download worker started")
 
-    # Start cleanup scheduler in background
-    from app.services.storage import cleanup_scheduler
-
-    _cleanup_task = asyncio.create_task(cleanup_scheduler(storage, interval=3600))
+    # Start periodic job and file retention cleanup in background
+    _cleanup_task = asyncio.create_task(
+        _maintenance_scheduler(job_service=job_service, storage=storage, interval=600.0)
+    )
     logger.info("Cleanup scheduler started")
 
     logger.info("Application startup complete", version=__version__)

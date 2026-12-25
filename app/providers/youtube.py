@@ -57,6 +57,7 @@ class YouTubeProvider(VideoProvider):
         self.cookie_path: str = config.get("cookie_path") or "/app/cookies/youtube.txt"
         self.retry_attempts: int = config.get("retry_attempts", 3)
         self.retry_backoff: list = config.get("retry_backoff", [2, 4, 8])
+        self.output_dir: str = config.get("output_dir") or "/app/downloads"
         self.cookie_service = cookie_service
 
         # Capture test mode at construction time (env var may not be visible in async context)
@@ -546,6 +547,8 @@ class YouTubeProvider(VideoProvider):
             self.cookie_path,
             "--print",
             "after_move:filepath",  # Print final file path
+            "--paths",
+            self.output_dir,
         ]
 
         # Format selection and MP4 faststart remuxing for video downloads

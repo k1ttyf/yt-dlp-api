@@ -4,6 +4,9 @@ This module implements requirement 14: Download Endpoint.
 - POST /api/v1/download with async and sync modes
 """
 
+import asyncio
+from typing import Any, NoReturn, Optional
+
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import JSONResponse
@@ -12,7 +15,7 @@ from app.api.schemas import DownloadRequest, DownloadResponse, SyncDownloadRespo
 from app.core.template import TemplateProcessor
 from app.core.validation import FormatValidator, URLValidator
 from app.middleware.auth import require_api_key
-from app.models.job import JobStatus
+from app.models.job import Job, JobStatus
 from app.providers.exceptions import InvalidURLError
 from app.providers.manager import ProviderManager
 from app.services.download_queue import PRIORITY_DOWNLOAD, DownloadQueue
@@ -49,6 +52,84 @@ async def get_download_queue() -> DownloadQueue:
 async def get_download_worker() -> DownloadWorker:
     """Get download worker instance."""
     raise NotImplementedError("Download worker dependency not configured")
+
+
+def _extract_provider_video_key(provider: Any, url: str) -> Optional[str]:
+    """Extract canonical video ID from provider when supported."""
+    extractor = getattr(provider, "extract_video_id", None)
+    result = extractor(url) if callable(extractor) else None
+    return result if isinstance(result, str) and result else None
+
+
+def _raise_for_failed_job(job: Job) -> NoReturn:
+    """Raise appropriate HTTPException for a failed download job."""
+    error_message = job.error_message or "Download failed"
+    lowered = error_message.lower()
+    if "unavailable" in lowered:
+        status_code = status.HTTP_404_NOT_FOUND
+        error_code = "VIDEO_UNAVAILABLE"
+    elif "format" in lowered:
+        status_code = status.HTTP_400_BAD_REQUEST
+        error_code = "FORMAT_NOT_FOUND"
+    else:
+        status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
+        error_code = "DOWNLOAD_FAILED"
+
+    raise HTTPException(
+        status_code=status_code,
+        detail={"error_code": error_code, "message": error_message},
+    )
+
+
+async def _build_reused_job_response(
+    reused_job: Job,
+    request: DownloadRequest,
+    job_service: JobService,
+    download_queue: DownloadQueue,
+) -> Optional[JSONResponse]:
+    """Return HTTP response for a cached or in-flight reusable job."""
+    if request.async_mode:
+        queue_pos = (
+            download_queue.get_queue_position(reused_job.job_id)
+            if reused_job.status == JobStatus.PENDING
+            else None
+        )
+        msg = (
+            "Cached download reused"
+            if reused_job.status == JobStatus.COMPLETED
+            else "Active download job reused"
+        )
+        response = DownloadResponse(
+            job_id=reused_job.job_id,
+            status=reused_job.status.value,
+            created_at=reused_job.created_at.isoformat(),
+            queue_position=queue_pos,
+            message=msg,
+        )
+        return JSONResponse(
+            content=response.model_dump(),
+            status_code=status.HTTP_202_ACCEPTED,
+        )
+
+    active = {JobStatus.PENDING, JobStatus.PROCESSING, JobStatus.RETRYING}
+    current: Optional[Job] = reused_job
+    while current is not None and current.status in active:
+        await asyncio.sleep(0.2)
+        current = job_service.get_job(reused_job.job_id)
+
+    if current is not None and current.status == JobStatus.COMPLETED:
+        sync_resp = SyncDownloadResponse(
+            file_path=current.file_path or "",
+            file_size=current.file_size or 0,
+            duration=current.duration or 0.0,
+            format_id=request.format_id or "best",
+        )
+        return JSONResponse(
+            content=sync_resp.model_dump(),
+            status_code=status.HTTP_200_OK,
+        )
+
+    return None
 
 
 @router.post(
@@ -146,7 +227,7 @@ async def download_video(  # noqa: C901
 
     # Validate provider exists for URL
     try:
-        provider_manager.get_provider_for_url(request.url)
+        provider = provider_manager.get_provider_for_url(request.url)
     except InvalidURLError as e:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -166,6 +247,26 @@ async def download_video(  # noqa: C901
         "subtitle_lang": request.subtitle_lang,
         "webhook_url": request.webhook_url,
     }
+
+    # Reuse cached completed file or deduplicate in-flight download when no
+    # per-request webhook delivery is requested
+    if not request.webhook_url and hasattr(job_service, "find_reusable_job"):
+        reused = job_service.find_reusable_job(
+            url=request.url,
+            params=params,
+            key_extractor=lambda u: _extract_provider_video_key(provider, u),
+        )
+        if isinstance(reused, Job):
+            cached_response = await _build_reused_job_response(
+                reused, request, job_service, download_queue
+            )
+            if cached_response is not None:
+                logger.info(
+                    "download_job_reused",
+                    job_id=reused.job_id,
+                    status=reused.status.value,
+                )
+                return cached_response
 
     # Create job
     job = job_service.create_job(url=request.url, params=params)
@@ -255,26 +356,7 @@ async def download_video(  # noqa: C901
                 )
 
             elif updated_job.status == JobStatus.FAILED:
-                error_message = updated_job.error_message or "Download failed"
-
-                # Map error message to appropriate status code
-                if "unavailable" in error_message.lower():
-                    status_code = status.HTTP_404_NOT_FOUND
-                    error_code = "VIDEO_UNAVAILABLE"
-                elif "format" in error_message.lower():
-                    status_code = status.HTTP_400_BAD_REQUEST
-                    error_code = "FORMAT_NOT_FOUND"
-                else:
-                    status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
-                    error_code = "DOWNLOAD_FAILED"
-
-                raise HTTPException(
-                    status_code=status_code,
-                    detail={
-                        "error_code": error_code,
-                        "message": error_message,
-                    },
-                )
+                _raise_for_failed_job(updated_job)
 
             else:
                 # Still processing (shouldn't happen in sync mode)

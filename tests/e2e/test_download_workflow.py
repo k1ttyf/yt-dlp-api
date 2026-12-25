@@ -142,6 +142,44 @@ class TestDownloadWorkflow:
 
         assert completed, "Job did not complete in time"
 
+    def test_repeated_download_reuses_cached_file_in_output_dir(
+        self,
+        e2e_client: TestClient,
+        auth_headers: dict,
+        demo_video_url: str,
+        temp_downloads_dir: str,
+    ) -> None:
+        """Repeated download for same video+params reuses the cached completed job."""
+        from pathlib import Path
+
+        first = e2e_client.post(
+            "/api/v1/download",
+            json={"url": demo_video_url, "format_id": "22"},
+            headers=auth_headers,
+        )
+        assert first.status_code == 202
+        first_job_id = first.json()["job_id"]
+
+        job_data: dict = {}
+        for _ in range(20):
+            job_data = e2e_client.get(f"/api/v1/jobs/{first_job_id}", headers=auth_headers).json()
+            if job_data["status"] in ("completed", "failed"):
+                break
+            time.sleep(0.2)
+
+        assert job_data["status"] == "completed"
+        assert Path(job_data["file_path"]).parent == Path(temp_downloads_dir)
+
+        second = e2e_client.post(
+            "/api/v1/download",
+            json={"url": demo_video_url, "format_id": "22"},
+            headers=auth_headers,
+        )
+        assert second.status_code == 202
+        second_data = second.json()
+        assert second_data["job_id"] == first_job_id
+        assert second_data["status"] == "completed"
+
     def test_audio_extraction_workflow(
         self, e2e_client: TestClient, auth_headers: dict, short_video_url: str
     ) -> None:

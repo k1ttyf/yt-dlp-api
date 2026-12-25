@@ -7,9 +7,11 @@ This module implements requirement 15: Job Status Tracking.
 """
 
 import asyncio
+import contextlib
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Dict, List, Optional
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import structlog
 
@@ -22,6 +24,46 @@ class JobNotFoundError(Exception):
     """Raised when a job is not found."""
 
     pass
+
+
+def build_download_signature(
+    video_key: str,
+    params: Optional[Dict[str, Any]] = None,
+) -> Tuple[Any, ...]:
+    """Build a normalized cache signature for a download request.
+
+    Args:
+        video_key: Canonical video identifier or normalized URL.
+        params: Download request parameters.
+
+    Returns:
+        Tuple uniquely identifying the requested output artifact.
+    """
+    p = params or {}
+    extract_audio = bool(p.get("extract_audio", False))
+    include_subs = bool(p.get("include_subtitles", False))
+    return (
+        video_key,
+        p.get("format_id") or None,
+        p.get("output_template") or None,
+        extract_audio,
+        (p.get("audio_format") or "mp3") if extract_audio else None,
+        include_subs,
+        p.get("subtitle_lang") if include_subs else None,
+    )
+
+
+def _refresh_completed_job_ttl(job: Job) -> bool:
+    """Return True if a completed job's file still exists and refresh its TTL."""
+    if not job.file_path:
+        return False
+    file_obj = Path(job.file_path)
+    if not file_obj.is_file():
+        return False
+    job.completed_at = datetime.now(timezone.utc)
+    with contextlib.suppress(OSError):
+        file_obj.touch()
+    return True
 
 
 class JobService:
@@ -361,6 +403,48 @@ class JobService:
             Total job count.
         """
         return len(self._jobs)
+
+    def find_reusable_job(
+        self,
+        url: str,
+        params: Optional[Dict[str, Any]] = None,
+        key_extractor: Optional[Callable[[str], Optional[str]]] = None,
+    ) -> Optional[Job]:
+        """Find an active or cached completed job matching the request.
+
+        Completed jobs are only reused if their output file still exists on
+        disk; on a cache hit, the job's retention timestamp and file mtime
+        are refreshed. Active jobs (pending/processing/retrying) are also
+        returned to deduplicate concurrent downloads of the same video.
+
+        Args:
+            url: Requested video URL.
+            params: Requested download parameters.
+            key_extractor: Optional callable extracting a canonical video ID.
+
+        Returns:
+            Matching Job if available, otherwise None.
+        """
+        target_key = (key_extractor(url) if key_extractor else None) or url.strip()
+        target_sig = build_download_signature(target_key, params)
+        active_statuses = {JobStatus.PENDING, JobStatus.PROCESSING, JobStatus.RETRYING}
+
+        candidates = sorted(self._jobs.values(), key=lambda j: j.created_at, reverse=True)
+        for job in candidates:
+            if job.status == JobStatus.FAILED:
+                continue
+
+            job_key = (key_extractor(job.url) if key_extractor else None) or job.url.strip()
+            if build_download_signature(job_key, job.params) != target_sig:
+                continue
+
+            if job.status == JobStatus.COMPLETED and _refresh_completed_job_ttl(job):
+                return job
+
+            if job.status in active_statuses:
+                return job
+
+        return None
 
 
 async def job_cleanup_scheduler(

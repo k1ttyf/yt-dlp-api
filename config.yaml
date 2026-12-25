@@ -19,6 +19,7 @@ storage:
 downloads:
   max_concurrent: 5
   queue_size: 100
+  job_ttl: 1  # hours
 
 rate_limiting:
   metadata_rpm: 100  # requests per minute

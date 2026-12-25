@@ -66,7 +66,7 @@ class MockYtdlpExecutor:
             return await self._mock_get_info(cmd)
         elif "-F" in cmd or "--list-formats" in cmd:
             return await self._mock_list_formats(cmd)
-        elif "--write-subs" in cmd or "--write-auto-subs" in cmd:
+        elif ("--write-subs" in cmd or "--write-auto-subs" in cmd) and "--skip-download" in cmd:
             return await self._mock_transcript(cmd)
         elif self._is_download_command(cmd):
             return await self._mock_download(cmd)
@@ -202,12 +202,13 @@ class MockYtdlpExecutor:
         url = self._extract_url(cmd)
         video_id = self._extract_video_id(url)
         output_template = self._extract_output_template(cmd)
+        target_dir = self._extract_paths_dir(cmd) or self.output_dir
 
         logger.info(
             "mock_download",
             video_id=video_id,
             output_template=output_template,
-            output_dir=self.output_dir,
+            output_dir=target_dir,
         )
 
         # Simulate download delay
@@ -231,7 +232,7 @@ class MockYtdlpExecutor:
         filename = f"{safe_title}-{video_id}.{ext}"
 
         # Create mock output file
-        output_path = Path(self.output_dir) / filename
+        output_path = (Path(target_dir) / filename).absolute()
 
         # Ensure output directory exists
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -283,6 +284,13 @@ class MockYtdlpExecutor:
 
         # Return a default ID if not found
         return "DEMO_VIDEO"
+
+    def _extract_paths_dir(self, cmd: List[str]) -> Optional[str]:
+        """Extract the download directory from the --paths argument."""
+        for i, arg in enumerate(cmd):
+            if arg == "--paths" and i + 1 < len(cmd):
+                return cmd[i + 1]
+        return None
 
     def _extract_output_template(self, cmd: List[str]) -> str:
         """Extract output template from -o argument."""

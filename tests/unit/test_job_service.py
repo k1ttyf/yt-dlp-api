@@ -1,6 +1,7 @@
 """Tests for job service."""
 
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -447,3 +448,59 @@ class TestJobServiceGlobalInstance:
 
         # Restore for other tests
         configure_job_service()
+
+
+class TestJobServiceCacheAndDeduplication:
+    """Tests for JobService.find_reusable_job cache hits and in-flight deduplication."""
+
+    def test_reuses_completed_job_when_file_exists(self, tmp_path: Path) -> None:
+        """Completed job with existing file on disk is returned and TTL is refreshed."""
+        video_file = tmp_path / "video.mp4"
+        video_file.write_bytes(b"mp4-content")
+
+        service = JobService(job_ttl_hours=1)
+        job = service.create_job(
+            url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            params={"format_id": "137", "extract_audio": False},
+        )
+        service.complete_job(job.job_id, str(video_file), 11, 1.5)
+        old_completed_at = datetime.now(timezone.utc) - timedelta(minutes=30)
+        job.completed_at = old_completed_at
+
+        reused = service.find_reusable_job(
+            url="https://youtu.be/dQw4w9WgXcQ",
+            params={"format_id": "137", "extract_audio": False},
+            key_extractor=lambda u: "dQw4w9WgXcQ",
+        )
+
+        assert reused is job
+        assert job.completed_at is not None
+        assert job.completed_at > old_completed_at
+
+    def test_skips_completed_job_when_file_deleted(self, tmp_path: Path) -> None:
+        """Completed job whose file was removed from disk is not reused."""
+        service = JobService(job_ttl_hours=1)
+        job = service.create_job(url="https://www.youtube.com/watch?v=abc")
+        service.complete_job(job.job_id, str(tmp_path / "gone.mp4"), 10, 1.0)
+
+        assert service.find_reusable_job(url="https://www.youtube.com/watch?v=abc") is None
+
+    def test_deduplicates_active_in_flight_job(self) -> None:
+        """Pending or processing job with matching signature is reused."""
+        service = JobService(job_ttl_hours=1)
+        job = service.create_job(
+            url="https://www.youtube.com/watch?v=abc",
+            params={"extract_audio": True, "audio_format": "mp3"},
+        )
+
+        reused = service.find_reusable_job(
+            url="https://www.youtube.com/watch?v=abc",
+            params={"extract_audio": True, "audio_format": "mp3"},
+        )
+        assert reused is job
+
+        different = service.find_reusable_job(
+            url="https://www.youtube.com/watch?v=abc",
+            params={"extract_audio": False},
+        )
+        assert different is None
