@@ -106,7 +106,6 @@ class TestRateLimiterInitialization:
         limiter = RateLimiter()
 
         assert limiter.get_endpoint_category("/api/v1/info") == "metadata"
-        assert limiter.get_endpoint_category("/api/v1/stats") == "metadata"
         assert limiter.get_endpoint_category("/api/v1/formats") == "metadata"
         assert limiter.get_endpoint_category("/api/v1/download") == "download"
 

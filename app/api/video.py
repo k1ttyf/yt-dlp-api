@@ -11,12 +11,10 @@ import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from app.api.schemas import (
-    CommentResponse,
     FormatsResponse,
     SubtitleResponse,
     VideoFormatResponse,
     VideoInfoResponse,
-    VideoStatsResponse,
 )
 from app.core.validation import URLValidator
 from app.middleware.auth import require_api_key
@@ -303,102 +301,4 @@ async def get_video_formats(
                 "error_code": "INTERNAL_ERROR",
                 "message": "An unexpected error occurred",
             },
-        )
-
-
-def _build_stats_response(stats: dict, include_comments: bool) -> VideoStatsResponse:
-    """Convert raw provider stats dict into a VideoStatsResponse."""
-    comments = None
-    if include_comments:
-        raw_comments = stats.get("comments") or []
-        comments = [
-            CommentResponse(
-                id=c["id"],
-                author=c["author"],
-                text=c["text"],
-                like_count=c.get("like_count", 0),
-                timestamp=c.get("timestamp"),
-                is_pinned=c.get("is_pinned", False),
-            )
-            for c in raw_comments
-        ]
-
-    return VideoStatsResponse(
-        video_id=stats["video_id"],
-        title=stats["title"],
-        author=stats["author"],
-        upload_date=stats["upload_date"],
-        duration=stats["duration"],
-        view_count=stats.get("view_count", 0),
-        like_count=stats.get("like_count"),
-        comment_count=stats.get("comment_count"),
-        channel_follower_count=stats.get("channel_follower_count"),
-        comments=comments,
-    )
-
-
-@router.get(
-    "/stats",
-    response_model=VideoStatsResponse,
-    dependencies=[Depends(require_api_key)],
-    responses={
-        400: {"description": "Invalid URL"},
-        404: {"description": "Video not found"},
-        500: {"description": "Server error"},
-    },
-)
-async def get_video_stats(
-    url: str = Query(..., description="Video URL"),  # noqa: B008
-    include_comments: bool = Query(  # noqa: B008
-        False, description="Include top comment texts in addition to counters"
-    ),
-    max_comments: int = Query(  # noqa: B008
-        20, ge=1, le=100, description="Max top comments when include_comments=true"
-    ),
-    provider_manager: ProviderManager = Depends(get_provider_manager),  # noqa: B008
-) -> VideoStatsResponse:
-    """Get video engagement statistics (views, likes, comments)."""
-    logger.info(
-        "video_stats_requested",
-        url=url,
-        include_comments=include_comments,
-        max_comments=max_comments,
-    )
-
-    validation = url_validator.validate(url)
-    if not validation.is_valid:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail={"error_code": "INVALID_URL", "message": validation.error_message},
-        )
-
-    try:
-        provider = provider_manager.get_provider_for_url(url)
-        stats = await provider.get_stats(
-            url=url,
-            include_comments=include_comments,
-            max_comments=max_comments,
-        )
-        return _build_stats_response(stats, include_comments=include_comments)
-    except InvalidURLError as e:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail={"error_code": "INVALID_URL", "message": str(e)},
-        )
-    except VideoUnavailableError as e:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail={"error_code": "VIDEO_UNAVAILABLE", "message": str(e)},
-        )
-    except ProviderError as e:
-        logger.error("provider_error", url=url, error=str(e))
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail={"error_code": "PROVIDER_ERROR", "message": str(e)},
-        )
-    except Exception as e:
-        logger.error("unexpected_error", url=url, error=str(e), exc_info=True)
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail={"error_code": "INTERNAL_ERROR", "message": "An unexpected error occurred"},
         )

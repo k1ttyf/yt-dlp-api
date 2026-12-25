@@ -21,16 +21,6 @@ RICK_ASTLEY_VIDEO: Dict[str, Any] = {
     "like_count": 15000000,
     "comment_count": 2300000,
     "channel_follower_count": 3500000,
-    "comments": [
-        {
-            "id": "c1",
-            "author": "@musicfan",
-            "text": "Still a classic!",
-            "like_count": 5000,
-            "timestamp": 1700000000,
-            "is_pinned": False,
-        }
-    ],
     "thumbnail": "https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg",
     "description": (
         "The official music video for Never Gonna Give You Up by Rick Astley.\n\n"

@@ -120,40 +120,6 @@ class VideoProvider(ABC):
         """
         raise ProviderError(f"{type(self).__name__} does not support transcripts")
 
-    async def get_stats(
-        self,
-        url: str,
-        include_comments: bool = False,
-        max_comments: int = 20,
-    ) -> Dict:
-        """
-        Extract engagement statistics (views, likes, comments) for a video.
-
-        Providers may override this to support comment list extraction; the
-        default implementation delegates to get_info().
-
-        Args:
-            url: Video URL
-            include_comments: Whether to fetch top comment entries
-            max_comments: Maximum number of top comments to return (1..100)
-
-        Returns:
-            Dictionary containing video engagement statistics
-        """
-        info = await self.get_info(url)
-        return {
-            "video_id": info["video_id"],
-            "title": info["title"],
-            "author": info["author"],
-            "upload_date": info["upload_date"],
-            "duration": info["duration"],
-            "view_count": info.get("view_count", 0),
-            "like_count": info.get("like_count"),
-            "comment_count": info.get("comment_count"),
-            "channel_follower_count": info.get("channel_follower_count"),
-            "comments": info.get("comments") if include_comments else None,
-        }
-
     @abstractmethod
     def get_cookie_path(self) -> Optional[str]:
         """

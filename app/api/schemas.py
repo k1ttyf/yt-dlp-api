@@ -42,17 +42,6 @@ class SubtitleResponse(BaseModel):
     auto_generated: bool = Field(..., examples=[False])
 
 
-class CommentResponse(BaseModel):
-    """Single video comment entry."""
-
-    id: str = Field(..., examples=["Ugwabc123"])
-    author: str = Field(..., examples=["@viewer"])
-    text: str = Field(..., examples=["Great video!"])
-    like_count: int = Field(0, examples=[42])
-    timestamp: Optional[int] = Field(None, description="Unix timestamp", examples=[1700000000])
-    is_pinned: bool = Field(False, examples=[False])
-
-
 class VideoInfoResponse(BaseModel):
     """Video metadata response."""
 
@@ -73,21 +62,6 @@ class VideoInfoResponse(BaseModel):
     )
     formats: Optional[List[VideoFormatResponse]] = None
     subtitles: Optional[List[SubtitleResponse]] = None
-
-
-class VideoStatsResponse(BaseModel):
-    """Video engagement statistics response (views, likes, comments)."""
-
-    video_id: str = Field(..., examples=["dQw4w9WgXcQ"])
-    title: str = Field(..., examples=["Rick Astley - Never Gonna Give You Up"])
-    author: str = Field(..., examples=["Rick Astley"])
-    upload_date: str = Field(..., examples=["20091025"])
-    duration: int = Field(..., description="Duration in seconds", examples=[212])
-    view_count: int = Field(..., examples=[1500000000])
-    like_count: Optional[int] = Field(None, examples=[15000000])
-    comment_count: Optional[int] = Field(None, examples=[2300000])
-    channel_follower_count: Optional[int] = Field(None, examples=[3500000])
-    comments: Optional[List[CommentResponse]] = None
 
 
 class FormatsResponse(BaseModel):

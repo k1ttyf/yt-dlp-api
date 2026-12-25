@@ -5,14 +5,14 @@
 [![Python](https://img.shields.io/badge/python-3.11+-blue)](https://github.com/k1ttyf/yt-dlp-api/blob/main/pyproject.toml)
 [![License: MIT](https://img.shields.io/github/license/k1ttyf/yt-dlp-api)](LICENSE)
 
-FastAPI service for downloading videos, pulling engagement stats and metadata, and extracting transcripts with [yt-dlp](https://github.com/yt-dlp/yt-dlp).
+FastAPI service for downloading videos, pulling metadata and engagement counts, and extracting transcripts with [yt-dlp](https://github.com/yt-dlp/yt-dlp).
 
 ## What it does
 
 - `GET /api/v1/jobs/{job_id}/file` streams finished files over HTTP. Video downloads default to H.264 + AAC in an MP4 container with `+faststart`, so files play without re-encoding in Telegram, iOS, QuickTime, and browsers.
 - Requests for the same video and format reuse cached files on disk (kept for 1 hour, refreshed on each hit) or attach to an active download instead of starting a second `yt-dlp` process.
 - `POST /api/v1/cancel` and `POST /api/v1/jobs/{job_id}/cancel` drop queued jobs or stop a running `yt-dlp` subprocess (`SIGTERM`, then `SIGKILL`).
-- `GET /api/v1/stats` returns view, like, comment, and subscriber counts, with an option to fetch top comments. `GET /api/v1/transcript` returns subtitles or auto-captions as JSON, plain text, SRT, or VTT without downloading media.
+- `GET /api/v1/info` returns video metadata along with view, like, comment, and subscriber counts (plus optional formats and subtitles). `GET /api/v1/transcript` returns subtitles or auto-captions as JSON, plain text, SRT, or VTT without downloading media.
 - Optional HMAC-signed webhooks notify your service on `job.completed`, `job.failed`, and `job.cancelled` (including cache hits), restricted to an explicit host allowlist.
 - For datacenter IPs, the stack pairs `curl-cffi` TLS impersonation, Node.js 22 with `yt-dlp-ejs`, and a `bgutil-ytdlp-pot-provider` sidecar for Proof-of-Origin (PO) tokens. Each run uses a temporary copy of the cookie file, and container health checks hit `/liveness` so they don't burn YouTube sessions.
 
@@ -55,20 +55,12 @@ uvicorn app.main:app --reload
 
 All API endpoints (except `/health`, `/liveness`, `/readiness`, `/docs`, `/redoc`, and `/metrics`) require the `X-API-Key` header.
 
-### Video info and stats
+### Video info
 
 ```bash
 # Full metadata (includes view_count, like_count, comment_count, channel_follower_count)
 curl -H "X-API-Key: your-api-key" \
   "http://localhost:8000/api/v1/info?url=https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-
-# Lightweight stats counters only (views, likes, comments, subscribers)
-curl -H "X-API-Key: your-api-key" \
-  "http://localhost:8000/api/v1/stats?url=https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-
-# Stats + top 10 comments text
-curl -H "X-API-Key: your-api-key" \
-  "http://localhost:8000/api/v1/stats?url=https://www.youtube.com/watch?v=dQw4w9WgXcQ&include_comments=true&max_comments=10"
 ```
 
 ### List formats
@@ -326,8 +318,7 @@ Common `.env` / environment variables (full reference: [CONFIGURATION.md](CONFIG
 | `/liveness` | GET | Lightweight container liveness probe |
 | `/readiness` | GET | Readiness probe (`yt-dlp` + storage) |
 | `/metrics` | GET | Prometheus metrics |
-| `/api/v1/info` | GET | Video metadata (includes views, likes, comments, formats, subtitles) |
-| `/api/v1/stats` | GET | Video engagement statistics (views, likes, comments, optional top comments) |
+| `/api/v1/info` | GET | Video metadata (includes views, likes, comment count, subscribers, formats, subtitles) |
 | `/api/v1/formats` | GET | Available video/audio formats |
 | `/api/v1/transcript` | GET | Video transcript as JSON, plain text, SRT, or VTT |
 | `/api/v1/download` | POST | Start or reuse a download job (async or sync, optional `webhook_url`) |
