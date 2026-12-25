@@ -325,6 +325,7 @@ class DownloadQueue:
                 if job_id in self._job_positions:
                     del self._job_positions[job_id]
                 self._update_positions()
+                self._update_metrics()
 
                 logger.info(
                     "job_removed_from_queue",

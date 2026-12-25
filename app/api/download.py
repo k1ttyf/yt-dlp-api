@@ -89,7 +89,15 @@ def _extract_provider_video_key(provider: Any, url: str) -> Optional[str]:
 
 
 def _raise_for_failed_job(job: Job) -> NoReturn:
-    """Raise appropriate HTTPException for a failed download job."""
+    """Raise appropriate HTTPException for a failed or cancelled download job."""
+    if job.status == JobStatus.CANCELLED:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "error_code": "DOWNLOAD_CANCELLED",
+                "message": job.error_message or "Download cancelled",
+            },
+        )
     error_message = job.error_message or "Download failed"
     lowered = error_message.lower()
     if "unavailable" in lowered:
@@ -155,6 +163,9 @@ async def _build_reused_job_response(
             content=sync_resp.model_dump(),
             status_code=status.HTTP_200_OK,
         )
+
+    if current is not None and current.status in (JobStatus.FAILED, JobStatus.CANCELLED):
+        _raise_for_failed_job(current)
 
     return None
 
@@ -382,7 +393,7 @@ async def download_video(  # noqa: C901
                     status_code=status.HTTP_200_OK,
                 )
 
-            elif updated_job.status == JobStatus.FAILED:
+            elif updated_job.status in (JobStatus.FAILED, JobStatus.CANCELLED):
                 _raise_for_failed_job(updated_job)
 
             else:

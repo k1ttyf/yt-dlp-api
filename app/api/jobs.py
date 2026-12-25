@@ -1,8 +1,10 @@
-"""Job status and file download API endpoints.
+"""Job status, cancellation, and file download API endpoints.
 
 This module implements requirement 15: Job Status Tracking.
 - GET /api/v1/jobs/{job_id}
 - GET /api/v1/jobs/{job_id}/file
+- POST /api/v1/jobs/{job_id}/cancel
+- POST /api/v1/cancel
 """
 
 from pathlib import Path
@@ -12,11 +14,12 @@ import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import FileResponse
 
-from app.api.schemas import JobStatusResponse
+from app.api.schemas import CancelJobRequest, JobCancelResponse, JobStatusResponse
 from app.middleware.auth import require_api_key
 from app.models.job import JobStatus
 from app.services.download_queue import DownloadQueue
-from app.services.job_service import JobNotFoundError, JobService
+from app.services.download_worker import DownloadWorker
+from app.services.job_service import JobNotCancellableError, JobNotFoundError, JobService
 
 logger = structlog.get_logger(__name__)
 
@@ -32,6 +35,11 @@ async def get_job_service() -> JobService:
 async def get_download_queue() -> DownloadQueue:
     """Get download queue instance."""
     raise NotImplementedError("Download queue dependency not configured")
+
+
+async def get_download_worker() -> DownloadWorker:
+    """Get download worker instance."""
+    raise NotImplementedError("Download worker dependency not configured")
 
 
 @router.get(
@@ -166,3 +174,65 @@ async def download_job_file(
         filename=resolved_path.name,
         media_type="application/octet-stream",
     )
+
+
+async def _execute_job_cancellation(
+    job_id: str,
+    download_worker: DownloadWorker,
+) -> JobCancelResponse:
+    """Cancel a queued or running job and map domain errors to HTTP exceptions."""
+    try:
+        job = await download_worker.cancel_job(job_id)
+    except JobNotFoundError:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={"error_code": "JOB_NOT_FOUND", "message": f"Job not found: {job_id}"},
+        )
+    except JobNotCancellableError as e:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={"error_code": "JOB_NOT_CANCELLABLE", "message": str(e)},
+        )
+
+    return JobCancelResponse(
+        job_id=job.job_id,
+        status=job.status.value,
+        completed_at=job.completed_at.isoformat() if job.completed_at else None,
+        message="Download job cancelled",
+    )
+
+
+@router.post(
+    "/jobs/{job_id}/cancel",
+    response_model=JobCancelResponse,
+    dependencies=[Depends(require_api_key)],
+    responses={
+        200: {"description": "Job cancelled"},
+        404: {"description": "Job not found"},
+        409: {"description": "Job already completed or failed"},
+    },
+)
+async def cancel_job_by_id(
+    job_id: str,
+    download_worker: DownloadWorker = Depends(get_download_worker),  # noqa: B008
+) -> JobCancelResponse:
+    """Cancel a pending, retrying, or running download job by its ID."""
+    return await _execute_job_cancellation(job_id, download_worker)
+
+
+@router.post(
+    "/cancel",
+    response_model=JobCancelResponse,
+    dependencies=[Depends(require_api_key)],
+    responses={
+        200: {"description": "Job cancelled"},
+        404: {"description": "Job not found"},
+        409: {"description": "Job already completed or failed"},
+    },
+)
+async def cancel_job_endpoint(
+    request: CancelJobRequest,
+    download_worker: DownloadWorker = Depends(get_download_worker),  # noqa: B008
+) -> JobCancelResponse:
+    """Cancel a pending, retrying, or running download job via request body."""
+    return await _execute_job_cancellation(request.job_id, download_worker)

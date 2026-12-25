@@ -1498,6 +1498,34 @@ class TestProcessCleanup:
             # Should have called cleanup on exception
             assert mock_cleanup.call_count >= 1
 
+    @pytest.mark.asyncio
+    async def test_cancelled_error_terminates_running_subprocess(self, youtube_provider):
+        """Test cancelling an in-flight yt-dlp execution terminates the OS subprocess."""
+        started = asyncio.Event()
+
+        async def slow_communicate():
+            started.set()
+            await asyncio.sleep(60)
+            return (b"", b"")
+
+        with patch("asyncio.create_subprocess_exec") as mock_subprocess:
+            mock_process = AsyncMock()
+            mock_process.returncode = None
+            mock_process.communicate = slow_communicate
+            mock_subprocess.return_value = mock_process
+
+            with patch.object(
+                youtube_provider, "_cleanup_process", new_callable=AsyncMock
+            ) as mock_cleanup:
+                task = asyncio.create_task(youtube_provider._execute_with_retry(["yt-dlp", "url"]))
+                await started.wait()
+                task.cancel()
+
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+
+                mock_cleanup.assert_awaited_once_with(mock_process)
+
 
 # =============================================================================
 # Transcript tests

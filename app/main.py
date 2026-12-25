@@ -381,6 +381,7 @@ def create_app() -> FastAPI:
     # Jobs router dependencies
     app.dependency_overrides[jobs.get_job_service] = get_job_service
     app.dependency_overrides[jobs.get_download_queue] = get_download_queue
+    app.dependency_overrides[jobs.get_download_worker] = get_download_worker
 
     # Register routers
     app.include_router(health.router)

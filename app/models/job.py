@@ -26,6 +26,7 @@ class JobStatus(str, Enum):
     RETRYING = "retrying"
     COMPLETED = "completed"
     FAILED = "failed"
+    CANCELLED = "cancelled"
 
 
 @dataclass
@@ -53,8 +54,8 @@ class Job:
     queue_position: Optional[int] = None
 
     def is_terminal(self) -> bool:
-        """Check if the job is in a terminal state (completed or failed)."""
-        return self.status in (JobStatus.COMPLETED, JobStatus.FAILED)
+        """Check if the job is in a terminal state (completed, failed, or cancelled)."""
+        return self.status in (JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED)
 
     def can_retry(self) -> bool:
         """Check if the job can be retried."""

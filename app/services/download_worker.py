@@ -11,11 +11,12 @@ import asyncio
 import contextlib
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Callable, Optional
 
 import structlog
 
 from app.core.metrics import MetricsCollector
+from app.models.job import Job, JobStatus
 from app.models.video import DownloadResult
 from app.providers.base import VideoProvider
 from app.providers.exceptions import DownloadError, ProviderError
@@ -63,6 +64,8 @@ class DownloadWorker:
         self.poll_interval = poll_interval
         self._running = False
         self._worker_task: Optional[asyncio.Task] = None
+        # Track running per-job tasks so in-progress downloads can be cancelled
+        self._active_tasks: dict[str, asyncio.Task] = {}
         # Strong references to in-flight webhook deliveries (fire-and-forget
         # tasks would otherwise be garbage collected mid-delivery)
         self._webhook_tasks: set = set()
@@ -130,8 +133,10 @@ class DownloadWorker:
                 job_id = await self.download_queue.dequeue()
 
                 if job_id:
-                    # Process the job in a separate task
-                    asyncio.create_task(self._process_job(job_id))
+                    # Process the job in a tracked background task
+                    task = asyncio.create_task(self._process_job(job_id))
+                    self._active_tasks[job_id] = task
+                    task.add_done_callback(self._make_task_cleanup_callback(job_id))
                 else:
                     # No job available, wait before polling again
                     await asyncio.sleep(self.poll_interval)
@@ -153,8 +158,9 @@ class DownloadWorker:
             job_id: The job's unique identifier.
         """
         job = self.job_service.get_job(job_id)
-        if not job:
-            logger.error("job_not_found_for_processing", job_id=job_id)
+        if not job or job.status == JobStatus.CANCELLED:
+            if not job:
+                logger.error("job_not_found_for_processing", job_id=job_id)
             await self.download_queue.release_slot(job_id)
             return
 
@@ -209,6 +215,11 @@ class DownloadWorker:
                 )
 
                 self._notify_webhook(job_id, "job.completed")
+
+        except asyncio.CancelledError:
+            download_status = "cancelled"
+            self._finalize_cancelled_job(job_id)
+            raise
 
         except DownloadError as e:
             await self._handle_download_error(job_id, e)
@@ -388,6 +399,62 @@ class DownloadWorker:
             )
             self._notify_webhook(job_id, "job.failed")
 
+    def _make_task_cleanup_callback(self, job_id: str) -> Callable[[asyncio.Task[Any]], None]:
+        """Return a done callback that removes job_id from active task tracking."""
+
+        def _cleanup(_task: asyncio.Task[Any]) -> None:
+            self._active_tasks.pop(job_id, None)
+
+        return _cleanup
+
+    def _finalize_cancelled_job(self, job_id: str) -> None:
+        """Mark an interrupted job as cancelled and notify webhook subscribers."""
+        current = self.job_service.get_job(job_id)
+        if current and current.status != JobStatus.CANCELLED:
+            self.job_service.cancel_job(job_id)
+        logger.info("job_cancelled_during_processing", job_id=job_id)
+        self._notify_webhook(job_id, "job.cancelled")
+
+    async def cancel_job(self, job_id: str) -> Job:
+        """Cancel a pending, retrying, or actively processing download job.
+
+        Args:
+            job_id: The job's unique identifier.
+
+        Returns:
+            The cancelled Job object.
+
+        Raises:
+            JobNotFoundError: If the job does not exist.
+            JobNotCancellableError: If the job has already completed or failed.
+        """
+        job = self.job_service.get_job_or_raise(job_id)
+        if job.status == JobStatus.CANCELLED:
+            return job
+
+        # Validate state transition and mark cancelled immediately
+        cancelled_job = self.job_service.cancel_job(job_id)
+
+        # Remove from queue if still waiting
+        removed_from_queue = await self.download_queue.remove_job(job_id)
+
+        # Interrupt running download subprocess task if currently executing
+        running_task = self._active_tasks.get(job_id)
+        if running_task is not None and not running_task.done():
+            running_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await running_task
+        else:
+            self._notify_webhook(job_id, "job.cancelled")
+
+        logger.info(
+            "job_cancelled",
+            job_id=job_id,
+            removed_from_queue=removed_from_queue,
+            was_running=running_task is not None,
+        )
+        return self.job_service.get_job(job_id) or cancelled_job
+
     async def process_single_job(self, job_id: str) -> None:
         """Process a single job synchronously (for testing or sync mode).
 
@@ -396,7 +463,13 @@ class DownloadWorker:
         Args:
             job_id: The job's unique identifier.
         """
-        await self._process_job(job_id)
+        current_task = asyncio.current_task()
+        if current_task is not None:
+            self._active_tasks[job_id] = current_task
+        try:
+            await self._process_job(job_id)
+        finally:
+            self._active_tasks.pop(job_id, None)
 
 
 # Global download worker instance

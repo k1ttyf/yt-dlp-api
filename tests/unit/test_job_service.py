@@ -504,3 +504,22 @@ class TestJobServiceCacheAndDeduplication:
             params={"extract_audio": False},
         )
         assert different is None
+
+    def test_cancel_job_transitions_and_excludes_from_cache(self) -> None:
+        """Cancelling a pending/processing job marks it cancelled and non-reusable."""
+        from app.services.job_service import JobNotCancellableError
+
+        service = JobService(job_ttl_hours=1)
+        job = service.create_job(url="https://www.youtube.com/watch?v=abc")
+
+        cancelled = service.cancel_job(job.job_id)
+        assert cancelled.status == JobStatus.CANCELLED
+        assert cancelled.is_terminal() is True
+        assert cancelled.completed_at is not None
+        assert service.cancel_job(job.job_id).status == JobStatus.CANCELLED
+        assert service.find_reusable_job(url="https://www.youtube.com/watch?v=abc") is None
+
+        done_job = service.create_job(url="https://www.youtube.com/watch?v=def")
+        service.complete_job(done_job.job_id, "/tmp/out.mp4", 100, 1.0)
+        with pytest.raises(JobNotCancellableError):
+            service.cancel_job(done_job.job_id)

@@ -26,6 +26,12 @@ class JobNotFoundError(Exception):
     pass
 
 
+class JobNotCancellableError(Exception):
+    """Raised when attempting to cancel a completed or failed job."""
+
+    pass
+
+
 def build_download_signature(
     video_key: str,
     params: Optional[Dict[str, Any]] = None,
@@ -186,7 +192,7 @@ class JobService:
         # Update timestamp based on status transition
         if status == JobStatus.PROCESSING and old_status == JobStatus.PENDING:
             job.started_at = datetime.now(timezone.utc)
-        elif status in (JobStatus.COMPLETED, JobStatus.FAILED):
+        elif status in (JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED):
             job.completed_at = datetime.now(timezone.utc)
 
         # Update additional fields
@@ -300,6 +306,36 @@ class JobService:
             error_message=error_message,
         )
 
+    def cancel_job(
+        self,
+        job_id: str,
+        reason: str = "Cancelled by user",
+    ) -> Job:
+        """Mark a job as cancelled.
+
+        Args:
+            job_id: The job's unique identifier.
+            reason: Human-readable cancellation reason.
+
+        Returns:
+            The updated Job object.
+
+        Raises:
+            JobNotFoundError: If the job does not exist.
+            JobNotCancellableError: If the job has already completed or failed.
+        """
+        job = self.get_job_or_raise(job_id)
+        if job.status == JobStatus.CANCELLED:
+            return job
+        if job.status in (JobStatus.COMPLETED, JobStatus.FAILED):
+            raise JobNotCancellableError(f"Cannot cancel job in '{job.status.value}' state")
+        return self.update_status(
+            job_id,
+            JobStatus.CANCELLED,
+            error_message=reason,
+            queue_position=None,
+        )
+
     def set_queue_position(self, job_id: str, position: int) -> Job:
         """Set a job's queue position.
 
@@ -371,7 +407,7 @@ class JobService:
             Number of jobs removed.
         """
         cutoff = datetime.now(timezone.utc) - timedelta(hours=self.job_ttl_hours)
-        terminal_statuses = {JobStatus.COMPLETED, JobStatus.FAILED}
+        terminal_statuses = {JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED}
 
         expired_ids = [
             job_id
@@ -431,7 +467,7 @@ class JobService:
 
         candidates = sorted(self._jobs.values(), key=lambda j: j.created_at, reverse=True)
         for job in candidates:
-            if job.status == JobStatus.FAILED:
+            if job.status in (JobStatus.FAILED, JobStatus.CANCELLED):
                 continue
 
             job_key = (key_extractor(job.url) if key_extractor else None) or job.url.strip()

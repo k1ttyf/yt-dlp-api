@@ -412,3 +412,75 @@ class TestWebhookNotifications:
             "https://hooks.example.com/one",
             "https://hooks.example.com/two",
         ]
+
+
+class TestWorkerJobCancellation:
+    """Tests for cancelling queued and running download jobs."""
+
+    @pytest.mark.asyncio
+    async def test_cancel_running_download_interrupts_provider_and_releases_slot(self):
+        """Cancelling an active job aborts provider.download and releases the queue slot."""
+        from app.models.job import JobStatus
+        from app.services.download_queue import DownloadQueue
+        from app.services.job_service import JobService
+
+        job_service = JobService(job_ttl_hours=1)
+        queue = DownloadQueue(max_concurrent=2, max_queue_size=10)
+        storage = MagicMock()
+
+        started = asyncio.Event()
+
+        async def slow_download(*args, **kwargs):
+            started.set()
+            await asyncio.sleep(60)
+            return DownloadResult("/tmp/v.mp4", 10, 1.0, "22")
+
+        provider = MagicMock()
+        provider.download = slow_download
+        provider_manager = MagicMock()
+        provider_manager.get_provider_for_url.return_value = provider
+
+        worker = DownloadWorker(
+            provider_manager=provider_manager,
+            job_service=job_service,
+            download_queue=queue,
+            storage_manager=storage,
+            poll_interval=0.01,
+        )
+
+        job = job_service.create_job("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+        await queue.enqueue(job.job_id)
+        await worker.start()
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2.0)
+            assert job_service.get_job_or_raise(job.job_id).status == JobStatus.PROCESSING
+
+            cancelled = await worker.cancel_job(job.job_id)
+            assert cancelled.status == JobStatus.CANCELLED
+            assert queue.get_active_count() == 0
+        finally:
+            await worker.stop()
+
+    @pytest.mark.asyncio
+    async def test_cancel_queued_pending_job_removes_from_queue(self):
+        """Cancelling a pending queued job removes it before execution."""
+        from app.models.job import JobStatus
+        from app.services.download_queue import DownloadQueue
+        from app.services.job_service import JobService
+
+        job_service = JobService(job_ttl_hours=1)
+        queue = DownloadQueue(max_concurrent=2, max_queue_size=10)
+        worker = DownloadWorker(
+            provider_manager=MagicMock(),
+            job_service=job_service,
+            download_queue=queue,
+            storage_manager=MagicMock(),
+        )
+
+        job = job_service.create_job("https://www.youtube.com/watch?v=abc12345678")
+        await queue.enqueue(job.job_id)
+        assert queue.get_queue_size() == 1
+
+        cancelled = await worker.cancel_job(job.job_id)
+        assert cancelled.status == JobStatus.CANCELLED
+        assert queue.get_queue_size() == 0

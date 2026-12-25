@@ -784,6 +784,10 @@ class YouTubeProvider(VideoProvider):
                     )
                     await asyncio.sleep(wait_time)
 
+            except asyncio.CancelledError:
+                await self._cleanup_process(process)
+                raise
+
             except asyncio.TimeoutError:
                 last_error = f"Timeout after {timeout}s"
                 # CRITICAL: Terminate process to avoid zombies

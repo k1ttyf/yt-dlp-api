@@ -1594,3 +1594,78 @@ class TestJobFileDownloadEndpoint:
 
         assert response.status_code == 404
         assert response.json()["detail"]["error_code"] == "FILE_NOT_FOUND"
+
+
+class TestJobCancelEndpoints:
+    """Tests for POST /api/v1/jobs/{job_id}/cancel and POST /api/v1/cancel."""
+
+    def test_cancel_job_via_body_endpoint(
+        self,
+        app: FastAPI,
+        mock_download_worker: MagicMock,
+    ) -> None:
+        """POST /api/v1/cancel cancels the specified job."""
+        cancelled_job = _make_job(JobStatus.CANCELLED, "Cancelled by user")
+        mock_download_worker.cancel_job = AsyncMock(return_value=cancelled_job)
+        app.dependency_overrides[jobs.get_download_worker] = lambda: mock_download_worker
+
+        client = TestClient(app)
+        response = client.post("/api/v1/cancel", json={"job_id": "job-123"})
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["job_id"] == "job-123"
+        assert data["status"] == "cancelled"
+        mock_download_worker.cancel_job.assert_awaited_once_with("job-123")
+
+    def test_cancel_job_via_path_endpoint(
+        self,
+        app: FastAPI,
+        mock_download_worker: MagicMock,
+    ) -> None:
+        """POST /api/v1/jobs/{job_id}/cancel cancels the specified job."""
+        cancelled_job = _make_job(JobStatus.CANCELLED, "Cancelled by user")
+        mock_download_worker.cancel_job = AsyncMock(return_value=cancelled_job)
+        app.dependency_overrides[jobs.get_download_worker] = lambda: mock_download_worker
+
+        client = TestClient(app)
+        response = client.post("/api/v1/jobs/job-123/cancel")
+
+        assert response.status_code == 200
+        assert response.json()["status"] == "cancelled"
+
+    def test_cancel_missing_job_returns_404(
+        self,
+        app: FastAPI,
+        mock_download_worker: MagicMock,
+    ) -> None:
+        """Unknown job_id returns 404 JOB_NOT_FOUND."""
+        from app.services.job_service import JobNotFoundError
+
+        mock_download_worker.cancel_job = AsyncMock(side_effect=JobNotFoundError("missing"))
+        app.dependency_overrides[jobs.get_download_worker] = lambda: mock_download_worker
+
+        client = TestClient(app)
+        response = client.post("/api/v1/cancel", json={"job_id": "missing"})
+
+        assert response.status_code == 404
+        assert response.json()["detail"]["error_code"] == "JOB_NOT_FOUND"
+
+    def test_cancel_completed_job_returns_409(
+        self,
+        app: FastAPI,
+        mock_download_worker: MagicMock,
+    ) -> None:
+        """Attempting to cancel an already completed job returns 409 JOB_NOT_CANCELLABLE."""
+        from app.services.job_service import JobNotCancellableError
+
+        mock_download_worker.cancel_job = AsyncMock(
+            side_effect=JobNotCancellableError("Cannot cancel job in 'completed' state")
+        )
+        app.dependency_overrides[jobs.get_download_worker] = lambda: mock_download_worker
+
+        client = TestClient(app)
+        response = client.post("/api/v1/jobs/job-123/cancel")
+
+        assert response.status_code == 409
+        assert response.json()["detail"]["error_code"] == "JOB_NOT_CANCELLABLE"

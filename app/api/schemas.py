@@ -181,7 +181,7 @@ class JobStatusResponse(BaseModel):
     status: str = Field(
         ...,
         description="Job status",
-        examples=["pending", "processing", "completed", "failed", "retrying"],
+        examples=["pending", "processing", "completed", "failed", "retrying", "cancelled"],
     )
     url: str = Field(..., examples=["https://www.youtube.com/watch?v=dQw4w9WgXcQ"])
     progress: int = Field(..., description="Progress percentage (0-100)", examples=[75])
@@ -194,6 +194,26 @@ class JobStatusResponse(BaseModel):
     started_at: Optional[str] = Field(None, examples=["2025-12-25T10:30:05Z"])
     completed_at: Optional[str] = Field(None, examples=["2025-12-25T10:31:00Z"])
     queue_position: Optional[int] = Field(None, examples=[3])
+
+
+class CancelJobRequest(BaseModel):
+    """Request body for POST /api/v1/cancel."""
+
+    job_id: str = Field(
+        ...,
+        min_length=1,
+        description="Unique job identifier to cancel",
+        examples=["550e8400-e29b-41d4-a716-446655440000"],
+    )
+
+
+class JobCancelResponse(BaseModel):
+    """Response for job cancellation endpoints."""
+
+    job_id: str = Field(..., examples=["550e8400-e29b-41d4-a716-446655440000"])
+    status: str = Field(..., examples=["cancelled"])
+    completed_at: Optional[str] = Field(None, examples=["2026-12-25T17:30:00Z"])
+    message: str = Field(..., examples=["Download job cancelled"])
 
 
 class ComponentHealth(BaseModel):
