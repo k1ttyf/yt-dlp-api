@@ -14,7 +14,7 @@ FastAPI service for downloading videos, pulling metadata and engagement counts, 
 - `POST /api/v1/cancel` and `POST /api/v1/jobs/{job_id}/cancel` drop queued jobs or stop a running `yt-dlp` subprocess (`SIGTERM`, then `SIGKILL`).
 - `GET /api/v1/info` returns video metadata along with view, like, comment, and subscriber counts (plus optional formats and subtitles). `GET /api/v1/transcript` returns subtitles or auto-captions as JSON, plain text, SRT, or VTT without downloading media.
 - Optional HMAC-signed webhooks notify your service on `job.completed`, `job.failed`, and `job.cancelled` (including cache hits), restricted to an explicit host allowlist.
-- For datacenter IPs, the stack pairs a real-Chromium `cookie-refresher` sidecar (Xvfb + CDP + Google Authenticator TOTP + SSH-only `noVNC`), `curl-cffi` TLS impersonation, Node.js 22 with `yt-dlp-ejs`, and `bgutil-ytdlp-pot-provider` for Proof-of-Origin (PO) tokens. Public videos download without cookies by default (`COOKIES_ON_DEMAND=true`), while `cookie-refresher` keeps `cookies/youtube.txt` fresh every 20 minutes (and on demand) for 18+ and sign-in videos. Container health checks hit `/liveness` so they don't burn YouTube sessions.
+- For datacenter IPs, the stack pairs a real-Chromium `cookie-refresher` sidecar (Xvfb, CDP, optional TOTP 2FA, and SSH-only `noVNC`), `curl-cffi` TLS impersonation, Node.js 22 with `yt-dlp-ejs`, and `bgutil-ytdlp-pot-provider` for Proof-of-Origin (PO) tokens. Public videos download without cookies by default (`COOKIES_ON_DEMAND=true`). When a video requires 18+ age verification or sign-in, `ytdlp-api` uses `cookies/youtube.txt`, which `cookie-refresher` refreshes every 20 minutes and on demand. Container health checks hit `/liveness` so they don't burn YouTube sessions.
 
 ## Quick start
 
@@ -31,7 +31,7 @@ API_KEY=["your-secure-api-key"]
 ALLOW_DEGRADED_START=true
 GOOGLE_EMAIL=your-burner-account@gmail.com
 GOOGLE_PASSWORD=your-account-password
-GOOGLE_TOTP_SECRET=JBSWY3DPEHPK3PXP
+GOOGLE_TOTP_SECRET=JBSWY3DPEHPK3PXP   # optional, omit if 2FA is off
 EOF
 
 sudo chown -R 1000:1000 ./cookies ./downloads ./logs
@@ -43,7 +43,7 @@ curl http://localhost:8000/liveness
 This starts four containers:
 - `ytdlp-api`: the FastAPI service (port `8000`, metrics on `9090`).
 - `bgutil-provider`: local PO token generator (`brainicism/bgutil-ytdlp-pot-provider`) used by `yt-dlp` on datacenter IPs.
-- `ytdlp-cookie-refresher`: real headed Chromium on Xvfb that logs into your dedicated Google account (with optional TOTP 2FA or one-time `noVNC`), runs YouTube's real BotGuard JS every 20 minutes, freezes on `robots.txt`, exports `cookies/youtube.txt`, and closes Chromium so tokens don't rotate in the background.
+- `ytdlp-cookie-refresher`: headed Chromium on Xvfb that signs into your Google account, runs YouTube's BotGuard JS every 20 minutes, parks on `robots.txt` to export `cookies/youtube.txt`, and closes the browser between runs so tokens don't rotate in the background.
 - `autoheal`: restarts `ytdlp-api` if its `/liveness` probe fails.
 
 ### Local development
@@ -213,25 +213,27 @@ def verify_webhook_signature(raw_body: bytes, signature_header: str, secret: str
     return hmac.compare_digest(expected, signature_header)
 ```
 
-## Cookie setup (YouTube on a VPS)
+## YouTube authentication and cookies
 
-With `COOKIES_ON_DEMAND=true` (the default), public YouTube videos download without cookies using `bgutil-provider` PO tokens. Cookies are only used when YouTube requires 18+ age verification or account sign-in.
+With `COOKIES_ON_DEMAND=true` (the default), public YouTube videos download without cookies using `bgutil-provider` PO tokens. Cookies are only used when YouTube asks for 18+ age verification or account sign-in.
 
-Because Google's anti-bot checks require real browser execution (BotGuard JS) to refresh `.youtube.com` `__Secure-1PSIDTS` tokens, the stack includes a **`cookie-refresher` sidecar** (`ytdlp-cookie-refresher`). Every 20 minutes — and immediately on demand if `yt-dlp` ever reports stale cookies — it boots a real Chromium instance on a virtual X11 display (`Xvfb`), refreshes the YouTube session inside a persistent browser profile, parks on `https://www.youtube.com/robots.txt`, exports `/app/cookies/youtube.txt`, and shuts Chromium down completely until the next cycle.
+Refreshing `.youtube.com` `__Secure-1PSIDTS` tokens requires executing Google's BotGuard JavaScript in a real browser. The `ytdlp-cookie-refresher` container handles this automatically: every 20 minutes (and on demand whenever `yt-dlp` reports stale cookies), it launches Chromium on a virtual X11 display (`Xvfb`) with a persistent profile, loads YouTube to roll the session tokens, opens `https://www.youtube.com/robots.txt`, writes `/app/cookies/youtube.txt`, and exits Chromium until the next cycle.
 
-### Option A. Automatic login with Google Authenticator 2FA (recommended)
+### Option A. Automatic login (`GOOGLE_EMAIL` and `GOOGLE_PASSWORD`)
 
-1. Create a **dedicated Google account** (birthday 18+, not signed in on your phone or desktop browser).
-2. In that account's **Google Account → Security → 2-Step Verification → Authenticator app**, click **Set up authenticator** → **Can't scan it?** and copy the Base32 secret key (for example `JBSW Y3DP EHPK 3PXP`), then finish verifying 2FA in Google's UI.
-3. Add the credentials to `.env` on your VPS (never commit `.env` to Git):
+1. Create a separate Google account (birthday 18+) and keep it signed out on your phone and personal browsers so another active session doesn't rotate its tokens.
+2. Optional, recommended for VPS IPs: enable Google Authenticator 2-Step Verification on that account (`Google Account -> Security -> 2-Step Verification -> Authenticator app -> Set up authenticator -> Can't scan it?`) and copy the Base32 secret key (for example `JBSW Y3DP EHPK 3PXP`).
+   - `GOOGLE_TOTP_SECRET` is not required if 2FA is disabled on the account; `cookie-refresher` will sign in with `GOOGLE_EMAIL` and `GOOGLE_PASSWORD` alone.
+   - Enabling Authenticator 2FA reduces login blocks from datacenter IPs. When an account without 2FA signs in from a hosting provider IP (especially in a different country), Google often stops password-only login with an SMS or device prompt that an automated browser cannot pass. With Authenticator enabled, Google asks for a 6-digit TOTP code instead, which `cookie-refresher` computes from `GOOGLE_TOTP_SECRET` and submits automatically.
+3. Add your credentials to `.env` on the server (keep `.env` out of Git):
 
 ```env
 GOOGLE_EMAIL=your-burner-account@gmail.com
 GOOGLE_PASSWORD=your-account-password
-GOOGLE_TOTP_SECRET=JBSWY3DPEHPK3PXP
+GOOGLE_TOTP_SECRET=JBSWY3DPEHPK3PXP   # omit if 2FA is disabled on the account
 ```
 
-4. Start or rebuild the stack and check the refresher status:
+4. Rebuild the stack and check the refresher status:
 
 ```bash
 sudo chown -R 1000:1000 ./cookies ./downloads ./logs
@@ -246,20 +248,20 @@ curl -X POST http://127.0.0.1:8085/refresh
 
 ### Option B. One-time interactive login via `noVNC` over SSH
 
-If you prefer not to store credentials in `.env` — or if Google asks for a one-time confirmation on a brand-new VPS IP (`"manual_login_required": true` in `curl http://127.0.0.1:8085/health`) — sign in once directly inside the server's Chromium window:
+Use this if you don't want credentials in `.env`, or if `curl http://127.0.0.1:8085/health` reports `"manual_login_required": true` because Google asked for a one-time confirmation on a new server IP:
 
-1. On your local machine, forward port `6080` over SSH:
+1. Forward port `6080` from your local machine over SSH:
    ```bash
    ssh -L 6080:127.0.0.1:6080 user@YOUR_SERVER_IP
    ```
-2. On the VPS, tell `cookie-refresher` to open the interactive login window:
+2. On the VPS, open the interactive Chromium window:
    ```bash
    curl -X POST http://127.0.0.1:8085/interactive/start
    ```
-3. Open `http://localhost:6080/vnc.html?autoconnect=true` in your local browser and sign into your dedicated Google account.
-4. As soon as you land on `youtube.com` signed in, `cookie-refresher` automatically switches to `robots.txt`, exports `cookies/youtube.txt`, closes Chromium, reloads `ytdlp-api`, and keeps refreshing that persistent profile every 20 minutes.
+3. Open `http://localhost:6080/vnc.html?autoconnect=true` in your local browser and sign into the Google account.
+4. Once `youtube.com` loads as signed in, `cookie-refresher` switches to `robots.txt`, writes `cookies/youtube.txt`, closes Chromium, reloads `ytdlp-api`, and continues refreshing that saved browser profile every 20 minutes.
 
-> **Proxy note:** By default `YTDLP_PROXY` is empty so `ytdlp-api`, `bgutil-provider`, and `cookie-refresher` all share your VPS's own IPv4 address. If you set `YTDLP_PROXY` in `.env` (for example to a dedicated ISP/residential proxy), Docker Compose passes it to all three containers so PO tokens, cookie refreshes, and downloads always egress from the same IP.
+> Note on proxies: `YTDLP_PROXY` is empty by default so `ytdlp-api`, `bgutil-provider`, and `cookie-refresher` all connect directly from your VPS IPv4 address. If you set `YTDLP_PROXY` in `.env` (for example to an ISP or residential proxy), Docker Compose passes it to all three containers so PO tokens, cookie refreshes, and downloads share the same exit IP.
 
 ## Architecture
 
@@ -291,9 +293,9 @@ Common `.env` / environment variables (full reference: [CONFIGURATION.md](CONFIG
 | `COOKIES_ON_DEMAND` / `APP_YOUTUBE_COOKIES_ON_DEMAND` | `true` (in `docker-compose.yml` / `config.yaml`) | Download public videos without cookies; retry with cookies only for 18+ / sign-in videos |
 | `COOKIE_REFRESHER_URL` / `APP_YOUTUBE_COOKIE_REFRESHER_URL` | `http://cookie-refresher:8085` | Internal URL of the Chromium `cookie-refresher` sidecar |
 | `COOKIE_REFRESH_INTERVAL` | `1200` | Seconds between scheduled Chromium cookie refreshes (default 20 min) |
-| `GOOGLE_EMAIL` | – | Dedicated Google account email for `cookie-refresher` auto-login |
-| `GOOGLE_PASSWORD` | – | Dedicated Google account password for `cookie-refresher` auto-login |
-| `GOOGLE_TOTP_SECRET` | – | Optional Base32 secret (or `otpauth://` URI) for Google Authenticator 2FA |
+| `GOOGLE_EMAIL` | – | Google account email for `cookie-refresher` auto-login |
+| `GOOGLE_PASSWORD` | – | Google account password for `cookie-refresher` auto-login |
+| `GOOGLE_TOTP_SECRET` | – | Optional Base32 key (or `otpauth://` URI) if Google Authenticator 2FA is enabled on the account |
 | `YTDLP_POT_PROVIDER_URL` | `http://bgutil-provider:4416` | `bgutil` PO token HTTP provider URL |
 | `YTDLP_PROXY` | – | Optional HTTP/SOCKS5 proxy shared by `yt-dlp`, `bgutil-provider`, and `cookie-refresher` |
 | `WEBHOOKS_ENABLED` / `APP_WEBHOOKS_ENABLED` | `false` | Master switch for job webhooks |
