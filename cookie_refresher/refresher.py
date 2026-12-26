@@ -7,6 +7,7 @@ import os
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Coroutine, Dict, Optional
+from urllib.parse import urlparse
 
 import httpx
 import structlog
@@ -169,14 +170,66 @@ class BrowserCookieRefresher:
             """)
         return bool(logged_in)
 
+    async def _get_safe_page_location(self, session: CDPSession) -> str:
+        """Return current page origin + path without query parameters for safe logging."""
+        raw_url = str(await session.evaluate("location.href") or "")
+        if not raw_url:
+            return ""
+        parsed = urlparse(raw_url)
+        return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+
+    async def _handle_youtube_consent_if_needed(self, session: CDPSession) -> None:
+        """Accept or dismiss consent.youtube.com interstitials common on European VPS IPs."""
+        current_url = str(await session.evaluate("location.href") or "")
+        if "consent.youtube.com" not in current_url and "consent.google.com" not in current_url:
+            return
+        clicked = await session.click_selector(
+            'form[action*="save"] button, button[jsname="b3VHJd"], button[jsname="tWT92d"]'
+        )
+        if clicked:
+            await asyncio.sleep(3.0)
+
     async def _detect_manual_gate(self, session: CDPSession) -> Optional[str]:
-        """Detect CAPTCHA or security blocks without ever interacting with them."""
+        """Detect visible CAPTCHA challenges or security blocks without interacting with them.
+
+        Google's standard sign-in HTML always embeds a hidden 0x0 ``img#captchaimg``,
+        ``input[type="hidden"][name="ca"]``, and an invisible reCAPTCHA Enterprise
+        anchor badge. Only visible challenges blocking login are treated as gates.
+        """
         gate = await session.evaluate("""
             (() => {
-                if (document.querySelector(
-                    'iframe[src*="recaptcha"], img#captchaimg, input[name="ca"]'
-                )) {
+                const isVisible = (el) => {
+                    if (!el) return false;
+                    const rect = el.getBoundingClientRect();
+                    if (rect.width < 25 || rect.height < 25) return false;
+                    const style = window.getComputedStyle(el);
+                    if (style.display === 'none' ||
+                        style.visibility === 'hidden' ||
+                        parseFloat(style.opacity || '1') === 0) {
+                        return false;
+                    }
+                    return el.offsetParent !== null;
+                };
+                const captchaImg = document.querySelector('img#captchaimg');
+                const captchaInput = document.querySelector(
+                    'input#ca:not([type="hidden"]), input[name="ca"]:not([type="hidden"])'
+                );
+                if (isVisible(captchaImg) && isVisible(captchaInput)) {
                     return 'captcha_challenge';
+                }
+                const bframes = document.querySelectorAll(
+                    'iframe[src*="recaptcha"][src*="bframe"]'
+                );
+                for (const frame of bframes) {
+                    const rect = frame.getBoundingClientRect();
+                    const style = window.getComputedStyle(frame);
+                    if (rect.width > 150 && rect.height > 150 &&
+                        style.display !== 'none' &&
+                        style.visibility !== 'hidden' &&
+                        parseFloat(style.opacity || '1') > 0 &&
+                        rect.bottom > 0 && rect.right > 0) {
+                        return 'captcha_challenge';
+                    }
                 }
                 const bodyText = (document.body && document.body.innerText) || '';
                 if (bodyText.includes('This browser or app may not be secure') ||
@@ -213,7 +266,8 @@ class BrowserCookieRefresher:
                 return False
             if await session.focus_and_type('input[type="email"], input#identifierId', email):
                 await asyncio.sleep(0.4)
-                await session.press_enter()
+                if not await session.click_selector("#identifierNext button, #identifierNext"):
+                    await session.press_enter()
                 return True
             await asyncio.sleep(0.6)
         return False
@@ -234,7 +288,8 @@ class BrowserCookieRefresher:
                 )
                 if typed:
                     await asyncio.sleep(0.4)
-                    await session.press_enter()
+                    if not await session.click_selector("#passwordNext button, #passwordNext"):
+                        await session.press_enter()
                     return True
             await asyncio.sleep(0.75)
         return False
@@ -265,6 +320,26 @@ class BrowserCookieRefresher:
                 return True
         return False
 
+    @staticmethod
+    def _is_post_login_redirect(url: str) -> bool:
+        """Return True if Google has redirected past the password/2FA stage."""
+        markers = ("youtube.com", "myaccount.google.com", "/speedbump/", "/signin/v2/speedbump")
+        return any(marker in url for marker in markers)
+
+    async def _submit_totp_code(self, session: CDPSession) -> Optional[str]:
+        """Compute and enter the 6-digit Google Authenticator code."""
+        if not self.config.google_totp_secret:
+            return "totp_required_but_secret_not_configured"
+        if seconds_remaining_in_window() < 4.0:
+            await asyncio.sleep(4.2)
+        code = generate_totp_code(self.config.google_totp_secret)
+        await session.focus_and_type(TOTP_INPUT_SELECTOR, code)
+        await asyncio.sleep(0.4)
+        if not await session.click_selector("#totpNext button, #totpNext"):
+            await session.press_enter()
+        await asyncio.sleep(4.0)
+        return None
+
     async def _complete_post_password_step(self, session: CDPSession) -> Optional[str]:
         """Handle 2-Step Verification TOTP prompt or redirect after password submission.
 
@@ -279,27 +354,18 @@ class BrowserCookieRefresher:
                 return gate
 
             current_url = str(await session.evaluate("location.href") or "")
-            if "youtube.com" in current_url or "myaccount.google.com" in current_url:
+            if self._is_post_login_redirect(current_url):
                 return None
 
             if await session.get_element_center(TOTP_INPUT_SELECTOR) is not None:
-                if not self.config.google_totp_secret:
-                    return "totp_required_but_secret_not_configured"
-                if seconds_remaining_in_window() < 4.0:
-                    await asyncio.sleep(4.2)
-                code = generate_totp_code(self.config.google_totp_secret)
-                await session.focus_and_type(TOTP_INPUT_SELECTOR, code)
-                await asyncio.sleep(0.4)
-                await session.press_enter()
-                await asyncio.sleep(4.0)
-                return None
+                return await self._submit_totp_code(session)
 
             if not tried_switcher and "challenge" in current_url and self.config.google_totp_secret:
                 tried_switcher = await self._try_switch_to_authenticator(session)
 
-        cookies = await session.get_all_cookies()
-        if has_youtube_auth_cookies(cookies):
-            return None
+            if has_youtube_auth_cookies(await session.get_all_cookies()):
+                return None
+
         return "post_login_verification_timeout"
 
     async def _perform_google_login(self, session: CDPSession) -> Optional[str]:
@@ -331,6 +397,7 @@ class BrowserCookieRefresher:
             return post_err
 
         await session.navigate(YOUTUBE_HOME_URL, settle_seconds=4.0)
+        await self._handle_youtube_consent_if_needed(session)
         if await self._is_youtube_logged_in(session):
             logger.info("chromium_google_login_succeeded")
             return None
@@ -392,11 +459,18 @@ class BrowserCookieRefresher:
             try:
                 session = await self._session_factory()
                 await session.navigate(YOUTUBE_HOME_URL, settle_seconds=4.0)
+                await self._handle_youtube_consent_if_needed(session)
 
                 if not await self._is_youtube_logged_in(session):
                     login_err = await self._perform_google_login(session)
                     if login_err is not None:
+                        page_loc = await self._get_safe_page_location(session)
                         await session.close()
+                        logger.warning(
+                            "chromium_login_stopped",
+                            reason=login_err,
+                            page=page_loc,
+                        )
                         if login_err in (
                             "captcha_challenge",
                             "google_browser_security_block",
@@ -405,7 +479,6 @@ class BrowserCookieRefresher:
                         ):
                             return self._mark_manual_login_needed(login_err)
                         self.last_error = login_err
-                        logger.warning("chromium_cookie_refresh_not_logged_in", reason=login_err)
                         return {"refreshed": False, "reason": login_err}
 
                 return await self._freeze_export_and_close(session)
