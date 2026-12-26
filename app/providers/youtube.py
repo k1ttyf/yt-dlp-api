@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import httpx
 import structlog
 
 from app.models.video import DownloadResult, VideoFormat
@@ -56,6 +57,13 @@ class YouTubeProvider(VideoProvider):
         self.config = config
         self.cookie_path: str = config.get("cookie_path") or "/app/cookies/youtube.txt"
         self.cookies_on_demand: bool = bool(config.get("cookies_on_demand", False))
+        raw_refresher = (
+            config.get("cookie_refresher_url")
+            or os.environ.get("APP_YOUTUBE_COOKIE_REFRESHER_URL")
+            or os.environ.get("COOKIE_REFRESHER_URL")
+            or ""
+        )
+        self.cookie_refresher_url: Optional[str] = str(raw_refresher).strip().rstrip("/") or None
         self.retry_attempts: int = config.get("retry_attempts", 3)
         self.retry_backoff: list = config.get("retry_backoff", [2, 4, 8])
         self.output_dir: str = config.get("output_dir") or "/app/downloads"
@@ -760,31 +768,108 @@ class YouTubeProvider(VideoProvider):
             result = await executor.execute(cmd, timeout)
             return subprocess.CompletedProcess(cmd, result.returncode, result.stdout, result.stderr)
 
-        # Real executions run against a private writable cookie copy and persist
-        # any rotated session tokens back into the cookie file on clean exit.
+        # Real executions run against a private throwaway cookie copy so yt-dlp's
+        # MozillaCookieJar never mutates or desynchronizes the browser-managed file.
         has_cookies = "--cookies" in cmd
         try:
-            with exec_cookie_copy(cmd, persist_updates=True) as exec_cmd:
+            with exec_cookie_copy(cmd, persist_updates=False) as exec_cmd:
                 return await self._execute_attempts(exec_cmd, timeout)
         except DownloadError as err:
             err_text = str(err)
-            if (
-                not has_cookies
-                and self._requires_cookie_auth(err_text)
-                and self.cookie_path
-                and os.path.isfile(self.cookie_path)
-            ):
-                logger.info("youtube_retrying_with_cookies_for_restricted_video")
-                authed_cmd = [cmd[0], "--cookies", self.cookie_path, *cmd[1:]]
-                with exec_cookie_copy(authed_cmd, persist_updates=True) as exec_cmd:
-                    return await self._execute_attempts(exec_cmd, timeout)
+            if not has_cookies and self._requires_cookie_auth(err_text):
+                return await self._retry_restricted_with_cookies(cmd, timeout, err)
 
             if has_cookies and self._is_stale_cookie_error(err_text):
-                logger.warning("youtube_stale_cookies_retrying_without_cookies")
-                cookieless_cmd = self._strip_cookies_arg(cmd)
-                return await self._execute_attempts(cookieless_cmd, timeout)
+                return await self._recover_from_stale_cookies(cmd, timeout)
 
             raise
+
+    async def _refresh_cookies_via_sidecar(self, force: bool = True) -> bool:
+        """Ask the internal Chromium cookie-refresher sidecar to mint fresh cookies."""
+        if not self.cookie_refresher_url or not self.cookie_refresher_url.startswith(
+            ("http://", "https://")
+        ):
+            return False
+
+        endpoint = f"{self.cookie_refresher_url}/refresh"
+        try:
+            async with httpx.AsyncClient(timeout=90.0, trust_env=False) as client:
+                resp = await client.post(endpoint, json={"force": force})
+            if resp.status_code != 200:
+                logger.warning(
+                    "youtube_sidecar_cookie_refresh_http_error",
+                    status_code=resp.status_code,
+                )
+                return False
+            data = resp.json()
+            refreshed = bool(data.get("refreshed"))
+            if refreshed:
+                if self.cookie_service is not None and hasattr(
+                    self.cookie_service, "_invalidate_cache"
+                ):
+                    self.cookie_service._invalidate_cache("youtube")
+                logger.info("youtube_sidecar_cookie_refresh_succeeded")
+            else:
+                logger.warning(
+                    "youtube_sidecar_cookie_refresh_declined",
+                    reason=data.get("reason"),
+                )
+            return refreshed
+        except Exception as e:
+            logger.warning("youtube_sidecar_cookie_refresh_failed", error=str(e))
+            return False
+
+    async def _retry_restricted_with_cookies(
+        self,
+        cmd: List[str],
+        timeout: Optional[float],
+        original_err: DownloadError,
+    ) -> subprocess.CompletedProcess:
+        """Retry an age/login-gated video using cookies, refreshing via sidecar if stale."""
+        if not self.cookie_path:
+            raise original_err
+
+        refreshed_already = False
+        if not os.path.isfile(self.cookie_path) and self.cookie_refresher_url:
+            refreshed_already = await self._refresh_cookies_via_sidecar(force=True)
+
+        if not os.path.isfile(self.cookie_path):
+            raise original_err
+
+        logger.info("youtube_retrying_with_cookies_for_restricted_video")
+        authed_cmd = [cmd[0], "--cookies", self.cookie_path, *cmd[1:]]
+        try:
+            with exec_cookie_copy(authed_cmd, persist_updates=False) as exec_cmd:
+                return await self._execute_attempts(exec_cmd, timeout)
+        except DownloadError as authed_err:
+            err_msg = str(authed_err)
+            needs_refresh = self._is_stale_cookie_error(err_msg) or self._requires_cookie_auth(
+                err_msg
+            )
+            if (
+                not refreshed_already
+                and needs_refresh
+                and await self._refresh_cookies_via_sidecar(force=True)
+            ):
+                logger.info("youtube_retrying_after_sidecar_cookie_refresh")
+                with exec_cookie_copy(authed_cmd, persist_updates=False) as exec_cmd:
+                    return await self._execute_attempts(exec_cmd, timeout)
+            raise
+
+    async def _recover_from_stale_cookies(
+        self,
+        cmd: List[str],
+        timeout: Optional[float],
+    ) -> subprocess.CompletedProcess:
+        """Recover from rotated/invalid cookies via sidecar refresh or cookieless fallback."""
+        if await self._refresh_cookies_via_sidecar(force=True):
+            logger.info("youtube_retrying_with_refreshed_sidecar_cookies")
+            with exec_cookie_copy(cmd, persist_updates=False) as exec_cmd:
+                return await self._execute_attempts(exec_cmd, timeout)
+
+        logger.warning("youtube_stale_cookies_retrying_without_cookies")
+        cookieless_cmd = self._strip_cookies_arg(cmd)
+        return await self._execute_attempts(cookieless_cmd, timeout)
 
     async def _execute_attempts(  # noqa: C901
         self,

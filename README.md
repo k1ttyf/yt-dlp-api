@@ -14,7 +14,7 @@ FastAPI service for downloading videos, pulling metadata and engagement counts, 
 - `POST /api/v1/cancel` and `POST /api/v1/jobs/{job_id}/cancel` drop queued jobs or stop a running `yt-dlp` subprocess (`SIGTERM`, then `SIGKILL`).
 - `GET /api/v1/info` returns video metadata along with view, like, comment, and subscriber counts (plus optional formats and subtitles). `GET /api/v1/transcript` returns subtitles or auto-captions as JSON, plain text, SRT, or VTT without downloading media.
 - Optional HMAC-signed webhooks notify your service on `job.completed`, `job.failed`, and `job.cancelled` (including cache hits), restricted to an explicit host allowlist.
-- For datacenter IPs, the stack pairs a Cloudflare WARP proxy sidecar (`ytdlp-warp`), `curl-cffi` TLS impersonation, Node.js 22 with `yt-dlp-ejs`, and `bgutil-ytdlp-pot-provider` for Proof-of-Origin (PO) tokens. Public videos download without cookies by default (`COOKIES_ON_DEMAND=true`), while a background `RotateCookies` loop refreshes `__Secure-1PSIDTS` every 15 minutes for 18+ and login-gated videos. Container health checks hit `/liveness` so they don't burn YouTube sessions.
+- For datacenter IPs, the stack pairs a real-Chromium `cookie-refresher` sidecar (Xvfb + CDP + Google Authenticator TOTP + SSH-only `noVNC`), `curl-cffi` TLS impersonation, Node.js 22 with `yt-dlp-ejs`, and `bgutil-ytdlp-pot-provider` for Proof-of-Origin (PO) tokens. Public videos download without cookies by default (`COOKIES_ON_DEMAND=true`), while `cookie-refresher` keeps `cookies/youtube.txt` fresh every 20 minutes (and on demand) for 18+ and sign-in videos. Container health checks hit `/liveness` so they don't burn YouTube sessions.
 
 ## Quick start
 
@@ -29,9 +29,11 @@ mkdir -p downloads cookies logs
 cat > .env << 'EOF'
 API_KEY=["your-secure-api-key"]
 ALLOW_DEGRADED_START=true
+GOOGLE_EMAIL=your-burner-account@gmail.com
+GOOGLE_PASSWORD=your-account-password
+GOOGLE_TOTP_SECRET=JBSWY3DPEHPK3PXP
 EOF
 
-# Place your exported YouTube cookies in ./cookies/youtube.txt (see Cookie setup below)
 sudo chown -R 1000:1000 ./cookies ./downloads ./logs
 
 docker compose up -d --build
@@ -41,7 +43,7 @@ curl http://localhost:8000/liveness
 This starts four containers:
 - `ytdlp-api`: the FastAPI service (port `8000`, metrics on `9090`).
 - `bgutil-provider`: local PO token generator (`brainicism/bgutil-ytdlp-pot-provider`) used by `yt-dlp` on datacenter IPs.
-- `ytdlp-warp`: local Cloudflare WARP HTTP/SOCKS5 proxy bound to `127.0.0.1:1080` on the host (`YTDLP_PROXY=http://warp:1080`).
+- `ytdlp-cookie-refresher`: real headed Chromium on Xvfb that logs into your dedicated Google account (with optional TOTP 2FA or one-time `noVNC`), runs YouTube's real BotGuard JS every 20 minutes, freezes on `robots.txt`, exports `cookies/youtube.txt`, and closes Chromium so tokens don't rotate in the background.
 - `autoheal`: restarts `ytdlp-api` if its `/liveness` probe fails.
 
 ### Local development
@@ -213,101 +215,51 @@ def verify_webhook_signature(raw_body: bytes, signature_header: str, secret: str
 
 ## Cookie setup (YouTube on a VPS)
 
-With `COOKIES_ON_DEMAND=true` (the default in `docker-compose.yml` and `config.yaml`), regular public videos download without cookies through `ytdlp-warp` and `bgutil-provider`. Cookies are only used when YouTube requires sign-in or 18+ age verification, and a background `RotateCookies` task refreshes short-lived tokens (`__Secure-1PSIDTS`, `SIDCC`) every 15 minutes so the session stays alive without storing your Google password or fighting 2FA.
+With `COOKIES_ON_DEMAND=true` (the default), public YouTube videos download without cookies using `bgutil-provider` PO tokens. Cookies are only used when YouTube requires 18+ age verification or account sign-in.
 
-YouTube still invalidates a cookie file within hours if:
-- you export it from a browser window that stays open (the browser keeps rotating `__Secure-1PSIDTS` in the background),
-- you use your personal Google account that is actively open on a phone or desktop, or
-- you sign in from a home IP and then use the cookie from a different server/proxy IP.
+Because Google's anti-bot checks require real browser execution (BotGuard JS) to refresh `.youtube.com` `__Secure-1PSIDTS` tokens, the stack includes a **`cookie-refresher` sidecar** (`ytdlp-cookie-refresher`). Every 20 minutes — and immediately on demand if `yt-dlp` ever reports stale cookies — it boots a real Chromium instance on a virtual X11 display (`Xvfb`), refreshes the YouTube session inside a persistent browser profile, parks on `https://www.youtube.com/robots.txt`, exports `/app/cookies/youtube.txt`, and shuts Chromium down completely until the next cycle.
 
-To export a clean session bound to the exact same WARP egress IP that `ytdlp-api` and the 15-minute rotator use, start the stack on your VPS first (`docker compose up -d`) so `ytdlp-warp` is listening on `127.0.0.1:1080`, then follow the steps below.
+### Option A. Automatic login with Google Authenticator 2FA (recommended)
 
-### Step 1. Forward port `1080` to the server's WARP proxy
+1. Create a **dedicated Google account** (birthday 18+, not signed in on your phone or desktop browser).
+2. In that account's **Google Account → Security → 2-Step Verification → Authenticator app**, click **Set up authenticator** → **Can't scan it?** and copy the Base32 secret key (for example `JBSW Y3DP EHPK 3PXP`), then finish verifying 2FA in Google's UI.
+3. Add the credentials to `.env` on your VPS (never commit `.env` to Git):
 
-Run this in a terminal on your local machine and leave it open while you export:
+```env
+GOOGLE_EMAIL=your-burner-account@gmail.com
+GOOGLE_PASSWORD=your-account-password
+GOOGLE_TOTP_SECRET=JBSWY3DPEHPK3PXP
+```
+
+4. Start or rebuild the stack and check the refresher status:
 
 ```bash
-ssh -L 1080:127.0.0.1:1080 user@YOUR_SERVER_IP
+sudo chown -R 1000:1000 ./cookies ./downloads ./logs
+docker compose up -d --build --force-recreate
+
+# Check refresher health (~15-25s after start)
+curl http://127.0.0.1:8085/health
+
+# Trigger an immediate refresh manually if needed
+curl -X POST http://127.0.0.1:8085/refresh
 ```
 
-> If you disabled the `warp` container (`YTDLP_PROXY=`), use a plain SSH SOCKS5 tunnel instead so the login happens from the VPS's own IP:
-> ```bash
-> ssh -D 1080 user@YOUR_SERVER_IP
-> ```
+### Option B. One-time interactive login via `noVNC` over SSH
 
-### Step 2. Launch an isolated Incognito browser through the tunnel
+If you prefer not to store credentials in `.env` — or if Google asks for a one-time confirmation on a brand-new VPS IP (`"manual_login_required": true` in `curl http://127.0.0.1:8085/health`) — sign in once directly inside the server's Chromium window:
 
-Open a second terminal on your local machine and start a separate Chrome profile routed through `socks5://127.0.0.1:1080`, pointing straight at `robots.txt` so YouTube's home-feed scripts don't run:
-
-**Windows (PowerShell):**
-```powershell
-& "C:\Program Files\Google\Chrome\Application\chrome.exe" `
-  --user-data-dir="$env:TEMP\yt-cookie-profile" `
-  --proxy-server="socks5://127.0.0.1:1080" `
-  --incognito "https://www.youtube.com/robots.txt"
-```
-
-**macOS / Linux:**
-```bash
-google-chrome \
-  --user-data-dir="/tmp/yt-cookie-profile" \
-  --proxy-server="socks5://127.0.0.1:1080" \
-  --incognito "https://www.youtube.com/robots.txt"
-```
-
-*(On macOS, replace `google-chrome` with `"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"`.)*
-
-### Step 3. Sign in, export from `robots.txt`, and close the browser right away
-
-1. Prepare a **dedicated Google account** that is not logged in on your phone or main browser. If you need 18+ downloads, make sure the account's birthday is 18+ and any age check on YouTube has already been completed once.
-2. In the temporary Chrome window, install [Get cookies.txt LOCALLY](https://chromewebstore.google.com/detail/get-cookiestxt-locally/cclelndahbckbenkjhflpdbgdldlbecc) (or [cookies.txt](https://addons.mozilla.org/en-US/firefox/addon/cookies-txt/) on Firefox), open `chrome://extensions`, go to the extension's **Details**, and turn on **Allow in Incognito**.
-3. Open `https://accounts.google.com` in that Incognito window and sign in to your dedicated account. Do not browse the YouTube feed or play videos.
-4. Navigate straight to `https://www.youtube.com/robots.txt`, click **Get cookies.txt LOCALLY**, choose **Netscape** format, and save the file as `youtube.txt`. Quick sanity check: the file should start with `# Netscape HTTP Cookie File` and contain `.youtube.com` lines such as `__Secure-1PSID` and `__Secure-1PSIDTS`.
-5. **Close the entire Incognito browser window immediately** — never click "Sign out", because signing out revokes the session token on Google's side.
-6. Delete the temporary browser profile and close the SSH tunnel (`Ctrl+C`):
-
-   **Windows (PowerShell):**
-   ```powershell
-   Remove-Item -Recurse -Force "$env:TEMP\yt-cookie-profile"
-   ```
-
-   **macOS / Linux:**
+1. On your local machine, forward port `6080` over SSH:
    ```bash
-   rm -rf /tmp/yt-cookie-profile
+   ssh -L 6080:127.0.0.1:6080 user@YOUR_SERVER_IP
    ```
+2. On the VPS, tell `cookie-refresher` to open the interactive login window:
+   ```bash
+   curl -X POST http://127.0.0.1:8085/interactive/start
+   ```
+3. Open `http://localhost:6080/vnc.html?autoconnect=true` in your local browser and sign into your dedicated Google account.
+4. As soon as you land on `youtube.com` signed in, `cookie-refresher` automatically switches to `robots.txt`, exports `cookies/youtube.txt`, closes Chromium, reloads `ytdlp-api`, and keeps refreshing that persistent profile every 20 minutes.
 
-### Step 4. Upload to the server and verify auto-rotation
-
-```bash
-# 1. Copy youtube.txt into ./cookies/ on the server
-scp ./youtube.txt user@YOUR_SERVER_IP:~/yt-dlp-api/cookies/youtube.txt
-
-# 2. Set ownership for the container user (UID 1000) and restrict permissions
-ssh user@YOUR_SERVER_IP "sudo chown 1000:1000 ~/yt-dlp-api/cookies/youtube.txt && sudo chmod 600 ~/yt-dlp-api/cookies/youtube.txt"
-
-# 3. Hot-reload cookies without restarting (resets the /health cache too)
-curl -X POST http://localhost:8000/api/v1/admin/reload-cookie \
-  -H "X-API-Key: your-api-key" \
-  -H "Content-Type: application/json" \
-  -d '{"provider": "youtube"}'
-
-# 4. Validate cookie format, auth cookies, and age
-curl -X POST http://localhost:8000/api/v1/admin/validate-cookie \
-  -H "X-API-Key: your-api-key" \
-  -H "Content-Type: application/json" \
-  -d '{"provider": "youtube"}'
-```
-
-If `ytdlp-api` started before `youtube.txt` existed, restart it once (`docker compose restart ytdlp-api`) or wait for the next 15-minute `RotateCookies` cycle. You can check rotation events in the container logs:
-
-```bash
-docker logs ytdlp-api 2>&1 | grep cookie_rotat
-```
-
-> **Note:** Each `yt-dlp` subprocess runs against a private temporary copy of `cookies/youtube.txt` and atomically merges rotated session tokens (`__Secure-1PSIDTS`, `SIDCC`) back while protecting long-lived `SID` / `__Secure-1PSID` cookies. If you test `yt-dlp` manually via `docker exec`, copy `/app/cookies/youtube.txt` to `/tmp/test.txt` first so a manual run doesn't overwrite the file directly:
-> ```bash
-> docker exec ytdlp-api sh -c "cp /app/cookies/youtube.txt /tmp/test.txt && yt-dlp --cookies /tmp/test.txt --simulate --print id https://www.youtube.com/watch?v=jNQXAC9IVRw && rm -f /tmp/test.txt"
-> ```
+> **Proxy note:** By default `YTDLP_PROXY` is empty so `ytdlp-api`, `bgutil-provider`, and `cookie-refresher` all share your VPS's own IPv4 address. If you set `YTDLP_PROXY` in `.env` (for example to a dedicated ISP/residential proxy), Docker Compose passes it to all three containers so PO tokens, cookie refreshes, and downloads always egress from the same IP.
 
 ## Architecture
 
@@ -320,12 +272,11 @@ flowchart LR
     Q --> W["Download worker\nretries + cancellation"]
     W --> Y["yt-dlp subprocess\nffmpeg / Node.js 22 / curl-cffi"]
     P["bgutil-provider\nPO Token sidecar :4416"] --> Y
-    WP["ytdlp-warp\nCloudflare WARP :1080"] --> Y
+    CR["cookie-refresher\nReal Chromium + TOTP + noVNC"] -->|cookies/youtube.txt| Y
+    Y -->|on-demand /refresh| CR
     Y --> S[("Storage\n1h TTL cleanup")]
     W -->|job.completed / failed / cancelled| WH["Webhook delivery\nHMAC + allowlist"]
     A --> M["Prometheus /metrics"]
-    CK["Cookie service & rotator\n15m RotateCookies + 18+ on-demand"] --> Y
-    WP --> CK
 ```
 
 ## Configuration
@@ -338,9 +289,13 @@ Common `.env` / environment variables (full reference: [CONFIGURATION.md](CONFIG
 | `ALLOW_DEGRADED_START` / `APP_SECURITY_ALLOW_DEGRADED_START` | `false` | Start without valid cookies |
 | `APP_YOUTUBE_COOKIE_PATH` | `/app/cookies/youtube.txt` | Path to the Netscape cookie file |
 | `COOKIES_ON_DEMAND` / `APP_YOUTUBE_COOKIES_ON_DEMAND` | `true` (in `docker-compose.yml` / `config.yaml`) | Download public videos without cookies; retry with cookies only for 18+ / sign-in videos |
-| `COOKIE_ROTATE_INTERVAL` / `APP_YOUTUBE_COOKIE_ROTATE_INTERVAL` | `900` | Seconds between background `RotateCookies` refreshes (`0` disables) |
+| `COOKIE_REFRESHER_URL` / `APP_YOUTUBE_COOKIE_REFRESHER_URL` | `http://cookie-refresher:8085` | Internal URL of the Chromium `cookie-refresher` sidecar |
+| `COOKIE_REFRESH_INTERVAL` | `1200` | Seconds between scheduled Chromium cookie refreshes (default 20 min) |
+| `GOOGLE_EMAIL` | – | Dedicated Google account email for `cookie-refresher` auto-login |
+| `GOOGLE_PASSWORD` | – | Dedicated Google account password for `cookie-refresher` auto-login |
+| `GOOGLE_TOTP_SECRET` | – | Optional Base32 secret (or `otpauth://` URI) for Google Authenticator 2FA |
 | `YTDLP_POT_PROVIDER_URL` | `http://bgutil-provider:4416` | `bgutil` PO token HTTP provider URL |
-| `YTDLP_PROXY` | `http://warp:1080` (in `docker-compose.yml`) | HTTP/SOCKS5 proxy used by `yt-dlp` and the cookie rotator |
+| `YTDLP_PROXY` | – | Optional HTTP/SOCKS5 proxy shared by `yt-dlp`, `bgutil-provider`, and `cookie-refresher` |
 | `WEBHOOKS_ENABLED` / `APP_WEBHOOKS_ENABLED` | `false` | Master switch for job webhooks |
 | `WEBHOOKS_ALLOWED_HOSTS` / `APP_WEBHOOKS_ALLOWED_HOSTS` | `[]` | Comma-separated list or JSON array of allowed webhook hosts |
 | `WEBHOOKS_SECRET` / `APP_WEBHOOKS_SECRET` | – | Optional HMAC-SHA256 signing secret |

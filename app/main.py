@@ -221,6 +221,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         youtube_config = {
             "cookie_path": config.providers.youtube.cookie_path,
             "cookies_on_demand": config.providers.youtube.cookies_on_demand,
+            "cookie_refresher_url": config.providers.youtube.cookie_refresher_url,
             "retry_attempts": config.providers.youtube.retry_attempts,
             "retry_backoff": config.providers.youtube.retry_backoff,
             "output_dir": config.storage.output_dir,  # For mock executor in test mode

@@ -34,7 +34,8 @@ providers:
     enabled: true
     cookie_path: null  # Override with APP_YOUTUBE_COOKIE_PATH env var
     cookies_on_demand: true  # Use cookies only for 18+/restricted videos
-    cookie_rotate_interval: 900  # Refresh __Secure-1PSIDTS every 15 minutes
+    cookie_rotate_interval: 0  # Disabled in favor of real-Chromium cookie-refresher sidecar
+    cookie_refresher_url: null  # Override with COOKIE_REFRESHER_URL (http://cookie-refresher:8085)
     retry_attempts: 3
     retry_backoff: [2, 4, 8]
 

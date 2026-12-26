@@ -362,12 +362,15 @@ class StartupValidator:
         Returns:
             ComponentCheckResult with appropriate critical flag based on mode.
         """
-        if provider == "youtube" and self.config.providers.youtube.cookies_on_demand:
+        yt_cfg = self.config.providers.youtube
+        if provider == "youtube" and (
+            yt_cfg.cookies_on_demand or bool(yt_cfg.cookie_refresher_url)
+        ):
             return ComponentCheckResult(
                 name="cookies",
                 passed=True,
                 critical=False,
-                message=f"Cookies on-demand active ({message}); public videos remain enabled",
+                message=f"Cookies deferred to on-demand/refresher ({message})",
             )
         if self.allow_degraded:
             # In test mode, don't disable providers (we use mocks)
@@ -511,6 +514,16 @@ class StartupValidator:
 
         return lines
 
+    _MANAGED_HEADER = "# Added by yt-dlp-api for JavaScript challenge resolution"
+
+    @classmethod
+    def _strip_previous_managed_block(cls, content: str) -> str:
+        """Remove any previously appended yt-dlp-api managed block before re-rendering."""
+        idx = content.find(cls._MANAGED_HEADER)
+        if idx == -1:
+            return content
+        return content[:idx].rstrip("\n")
+
     def configure_ytdlp_runtime(self) -> None:
         """Configure yt-dlp runtime flags, PO token provider, and optional proxy.
 
@@ -525,19 +538,22 @@ class StartupValidator:
 
         try:
             config_dir.mkdir(parents=True, exist_ok=True)
-            existing_content = config_file.read_text() if config_file.exists() else ""
+            raw_existing = config_file.read_text() if config_file.exists() else ""
+            user_content = self._strip_previous_managed_block(raw_existing)
 
-            lines_to_add = self._collect_ytdlp_runtime_lines(existing_content)
-            if not lines_to_add:
+            lines_to_add = self._collect_ytdlp_runtime_lines(user_content)
+            if not lines_to_add and raw_existing == user_content:
                 logger.debug("ytdlp_runtime_already_configured", config_file=str(config_file))
                 return
 
-            with config_file.open("a") as f:
-                if existing_content and not existing_content.endswith("\n"):
-                    f.write("\n")
-                f.write("# Added by yt-dlp-api for JavaScript challenge resolution\n")
-                for line in lines_to_add:
-                    f.write(f"{line}\n")
+            parts: List[str] = []
+            if user_content:
+                parts.append(user_content.rstrip("\n"))
+            if lines_to_add:
+                parts.append(self._MANAGED_HEADER)
+                parts.extend(lines_to_add)
+            new_content = ("\n".join(parts) + "\n") if parts else ""
+            config_file.write_text(new_content)
 
             logger.info("ytdlp_runtime_configured", config_file=str(config_file))
 

@@ -89,9 +89,10 @@ async def _rotate_via_httpx(
     google_cookies: Dict[str, str],
     proxy_url: Optional[str],
     timeout: float,
-) -> Dict[str, str]:
-    """Execute the RotateCookies handshake using httpx."""
-    rotated: Dict[str, str] = {}
+) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Execute the RotateCookies handshake using httpx, keeping domains isolated."""
+    yt_rotated: Dict[str, str] = {}
+    google_rotated: Dict[str, str] = {}
     client_kwargs: Dict[str, Any] = {
         "timeout": timeout,
         "follow_redirects": True,
@@ -106,13 +107,13 @@ async def _rotate_via_httpx(
             cookies=yt_cookies,
             headers={"Referer": "https://www.youtube.com/"},
         )
-        rotated.update(_collect_rotated_from_mapping(dict(page_resp.cookies)))
+        yt_rotated.update(_collect_rotated_from_mapping(dict(page_resp.cookies)))
 
         token_match = (
             _INIT_TOKEN_RE.search(page_resp.text) if page_resp.status_code == 200 else None
         )
         if token_match:
-            merged_yt = {**yt_cookies, **rotated}
+            merged_yt = {**yt_cookies, **yt_rotated}
             rot_resp = await client.post(
                 YT_ROTATE_URL,
                 cookies=merged_yt,
@@ -124,18 +125,18 @@ async def _rotate_via_httpx(
                     "X-Same-Domain": "1",
                 },
             )
-            rotated.update(_collect_rotated_from_mapping(dict(rot_resp.cookies)))
+            yt_rotated.update(_collect_rotated_from_mapping(dict(rot_resp.cookies)))
 
-        if "__Secure-1PSIDTS" not in rotated and "__Secure-1PSID" in google_cookies:
+        if "__Secure-1PSID" in google_cookies:
             g_resp = await client.post(
                 GOOGLE_ROTATE_URL,
                 cookies=google_cookies,
                 content=b'[658,"-0000000000000000000"]',
                 headers={"Content-Type": "application/json"},
             )
-            rotated.update(_collect_rotated_from_mapping(dict(g_resp.cookies)))
+            google_rotated.update(_collect_rotated_from_mapping(dict(g_resp.cookies)))
 
-    return rotated
+    return yt_rotated, google_rotated
 
 
 async def _rotate_via_curl_cffi(
@@ -143,11 +144,12 @@ async def _rotate_via_curl_cffi(
     google_cookies: Dict[str, str],
     proxy_url: Optional[str],
     timeout: float,
-) -> Dict[str, str]:
-    """Execute the RotateCookies handshake using curl_cffi Chrome TLS impersonation."""
+) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Execute the RotateCookies handshake using curl_cffi, keeping domains isolated."""
     from curl_cffi.requests import AsyncSession  # type: ignore[import-not-found]
 
-    rotated: Dict[str, str] = {}
+    yt_rotated: Dict[str, str] = {}
+    google_rotated: Dict[str, str] = {}
     session_kwargs: Dict[str, Any] = {"impersonate": "chrome", "timeout": timeout}
     if proxy_url:
         session_kwargs["proxies"] = {"http": proxy_url, "https": proxy_url}
@@ -158,13 +160,13 @@ async def _rotate_via_curl_cffi(
             cookies=yt_cookies,
             headers={"Referer": "https://www.youtube.com/"},
         )
-        rotated.update(_collect_rotated_from_mapping(dict(page_resp.cookies)))
+        yt_rotated.update(_collect_rotated_from_mapping(dict(page_resp.cookies)))
 
         token_match = (
             _INIT_TOKEN_RE.search(page_resp.text) if page_resp.status_code == 200 else None
         )
         if token_match:
-            merged_yt = {**yt_cookies, **rotated}
+            merged_yt = {**yt_cookies, **yt_rotated}
             rot_resp = await session.post(
                 YT_ROTATE_URL,
                 cookies=merged_yt,
@@ -176,18 +178,18 @@ async def _rotate_via_curl_cffi(
                     "X-Same-Domain": "1",
                 },
             )
-            rotated.update(_collect_rotated_from_mapping(dict(rot_resp.cookies)))
+            yt_rotated.update(_collect_rotated_from_mapping(dict(rot_resp.cookies)))
 
-        if "__Secure-1PSIDTS" not in rotated and "__Secure-1PSID" in google_cookies:
+        if "__Secure-1PSID" in google_cookies:
             g_resp = await session.post(
                 GOOGLE_ROTATE_URL,
                 cookies=google_cookies,
                 data='[658,"-0000000000000000000"]',
                 headers={"Content-Type": "application/json"},
             )
-            rotated.update(_collect_rotated_from_mapping(dict(g_resp.cookies)))
+            google_rotated.update(_collect_rotated_from_mapping(dict(g_resp.cookies)))
 
-    return rotated
+    return yt_rotated, google_rotated
 
 
 async def rotate_youtube_cookies_once(
@@ -195,7 +197,7 @@ async def rotate_youtube_cookies_once(
     proxy_url: Optional[str] = None,
     timeout: float = 15.0,
 ) -> bool:
-    """Perform one cookie rotation cycle and persist refreshed tokens to disk.
+    """Perform one cookie rotation cycle and persist domain-scoped tokens to disk.
 
     Args:
         cookie_path: Path to Netscape youtube.txt cookie file.
@@ -218,24 +220,46 @@ async def rotate_youtube_cookies_once(
 
     try:
         try:
-            rotated = await _rotate_via_curl_cffi(
+            yt_rotated, google_rotated = await _rotate_via_curl_cffi(
                 yt_cookies, google_cookies, effective_proxy, timeout
             )
         except ImportError:
-            rotated = await _rotate_via_httpx(yt_cookies, google_cookies, effective_proxy, timeout)
+            yt_rotated, google_rotated = await _rotate_via_httpx(
+                yt_cookies, google_cookies, effective_proxy, timeout
+            )
     except Exception as e:
         logger.warning("youtube_cookie_rotation_failed", error=str(e))
         return False
 
-    if not rotated:
+    if not yt_rotated and not google_rotated:
         logger.debug("youtube_cookie_rotation_noop")
         return False
 
-    # Set refreshed token expiry 1 year ahead in the Netscape file so yt-dlp keeps sending it
     future_expiry = int(time.time()) + 31536000
-    updated = update_netscape_cookie_values(cookie_path, rotated, expires_epoch=future_expiry)
+    updated_yt = (
+        update_netscape_cookie_values(
+            cookie_path,
+            yt_rotated,
+            expires_epoch=future_expiry,
+            domain_suffix="youtube.com",
+        )
+        if yt_rotated
+        else False
+    )
+    updated_google = (
+        update_netscape_cookie_values(
+            cookie_path,
+            google_rotated,
+            expires_epoch=future_expiry,
+            domain_suffix="google.com",
+        )
+        if google_rotated
+        else False
+    )
+    updated = updated_yt or updated_google
     if updated:
-        logger.info("youtube_cookies_rotated", rotated_keys=sorted(rotated.keys()))
+        rotated_keys = sorted(set(yt_rotated.keys()) | set(google_rotated.keys()))
+        logger.info("youtube_cookies_rotated", rotated_keys=rotated_keys)
     return updated
 
 

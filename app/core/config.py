@@ -110,11 +110,18 @@ class YouTubeProviderConfig(BaseConfigSection):
     enabled: bool = True
     cookie_path: Optional[str] = None
     cookies_on_demand: bool = False
-    cookie_rotate_interval: int = 900  # seconds (0 disables background RotateCookies)
+    cookie_rotate_interval: int = 0  # seconds (0 uses browser cookie-refresher sidecar instead)
+    cookie_refresher_url: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "APP_YOUTUBE_COOKIE_REFRESHER_URL",
+            "COOKIE_REFRESHER_URL",
+        ),
+    )
     retry_attempts: int = 3
     retry_backoff: List[int] = Field(default_factory=lambda: [2, 4, 8])
 
-    model_config = SettingsConfigDict(env_prefix="APP_YOUTUBE_")
+    model_config = SettingsConfigDict(env_prefix="APP_YOUTUBE_", populate_by_name=True)
 
 
 class ProvidersConfig(BaseConfigSection):

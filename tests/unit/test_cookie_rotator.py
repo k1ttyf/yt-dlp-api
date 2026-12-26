@@ -60,10 +60,17 @@ class TestCookieRotator:
         assert "__Secure-1PSID\tpsid-long-lived" in content
 
     @pytest.mark.asyncio
-    async def test_google_fallback_when_youtube_page_has_no_token(self, tmp_path: Path) -> None:
-        """Falls back to accounts.google.com/RotateCookies if RotateCookiesPage lacks init()."""
+    async def test_google_fallback_does_not_clobber_youtube_domain_token(
+        self, tmp_path: Path
+    ) -> None:
+        """Tokens from accounts.google.com only update .google.com, never .youtube.com."""
+        dual_domain_netscape = (
+            SAMPLE_NETSCAPE
+            + ".google.com\tTRUE\t/\tTRUE\t1999999999\t__Secure-1PSID\tg-psid\n"
+            + ".google.com\tTRUE\t/\tTRUE\t1999999999\t__Secure-1PSIDTS\tg-old-ts\n"
+        )
         cookie_file = tmp_path / "youtube.txt"
-        cookie_file.write_text(SAMPLE_NETSCAPE)
+        cookie_file.write_text(dual_domain_netscape)
 
         page_resp = MagicMock(status_code=200, text="<html></html>", cookies={})
         google_resp = MagicMock(
@@ -84,7 +91,11 @@ class TestCookieRotator:
             ok = await rotate_youtube_cookies_once(str(cookie_file))
 
         assert ok is True
-        assert "sidts-from-google" in cookie_file.read_text()
+        text = cookie_file.read_text()
+        assert ".google.com\tTRUE\t/\tTRUE" in text
+        assert "sidts-from-google" in text
+        # .youtube.com token must NOT be overwritten by .google.com token
+        assert ".youtube.com\tTRUE\t/\tTRUE\t1999999999\t__Secure-1PSIDTS\tsidts-old" in text
 
     @pytest.mark.asyncio
     async def test_skips_missing_or_unauthenticated_cookie_file(self, tmp_path: Path) -> None:

@@ -26,7 +26,7 @@ services:
     pids_limit: 200
     depends_on:
       - bgutil-provider
-      - warp
+      - cookie-refresher
     labels:
       - autoheal=true
 
@@ -57,10 +57,11 @@ services:
       - APP_YOUTUBE_ENABLED=true
       - APP_YOUTUBE_COOKIE_PATH=/app/cookies/youtube.txt
       - APP_YOUTUBE_COOKIES_ON_DEMAND=${COOKIES_ON_DEMAND:-true}
-      - APP_YOUTUBE_COOKIE_ROTATE_INTERVAL=${COOKIE_ROTATE_INTERVAL:-900}
+      - APP_YOUTUBE_COOKIE_ROTATE_INTERVAL=${COOKIE_ROTATE_INTERVAL:-0}
+      - APP_YOUTUBE_COOKIE_REFRESHER_URL=${COOKIE_REFRESHER_URL:-http://cookie-refresher:8085}
       - YTDLP_POT_PROVIDER_URL=${YTDLP_POT_PROVIDER_URL:-http://bgutil-provider:4416}
-      - YTDLP_PROXY=${YTDLP_PROXY:-http://warp:1080}
-      - NO_PROXY=localhost,127.0.0.1,bgutil-provider
+      - YTDLP_PROXY=${YTDLP_PROXY:-}
+      - NO_PROXY=localhost,127.0.0.1,bgutil-provider,cookie-refresher
 
       # Degraded mode - set to true to start without valid cookies
       - APP_SECURITY_ALLOW_DEGRADED_START=${ALLOW_DEGRADED_START:-true}
@@ -73,9 +74,11 @@ services:
       - WEBHOOKS_ENABLED
       - WEBHOOKS_ALLOWED_HOSTS
       - WEBHOOKS_SECRET
+      - WEBHOOKS_CACHE_DELAY
       - APP_WEBHOOKS_ENABLED
       - APP_WEBHOOKS_ALLOWED_HOSTS
       - APP_WEBHOOKS_SECRET
+      - APP_WEBHOOKS_CACHE_DELAY
 
     # Volume mounts (Req 42)
     volumes:
@@ -126,7 +129,46 @@ services:
     init: true
     expose:
       - "4416"
+    environment:
+      - HTTPS_PROXY=${YTDLP_PROXY:-}
+      - HTTP_PROXY=${YTDLP_PROXY:-}
+      - ALL_PROXY=${YTDLP_PROXY:-}
     mem_limit: 256m
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  cookie-refresher:
+    build:
+      context: .
+      dockerfile: cookie_refresher/Dockerfile
+    image: ytdlp-cookie-refresher:latest
+    container_name: ytdlp-cookie-refresher
+    restart: unless-stopped
+    shm_size: "1gb"
+    ports:
+      - "127.0.0.1:6080:6080"  # SSH-tunnel-only noVNC desktop for one-time manual login
+      - "127.0.0.1:8085:8085"  # Localhost-only refresher status & trigger API
+    expose:
+      - "8085"
+    environment:
+      - COOKIE_PATH=/cookies/youtube.txt
+      - CHROME_PROFILE_DIR=/data/chrome-profile
+      - REFRESH_INTERVAL_SECONDS=${COOKIE_REFRESH_INTERVAL:-1200}
+      - GOOGLE_EMAIL=${GOOGLE_EMAIL:-}
+      - GOOGLE_PASSWORD=${GOOGLE_PASSWORD:-}
+      - GOOGLE_TOTP_SECRET=${GOOGLE_TOTP_SECRET:-}
+      - YTDLP_PROXY=${YTDLP_PROXY:-}
+      - API_KEY=${API_KEY}
+      - API_RELOAD_URL=http://ytdlp-api:8000/api/v1/admin/reload-cookie
+    volumes:
+      - ./cookies:/cookies
+      - chrome-profile:/data/chrome-profile
+    mem_limit: 1536m
     security_opt:
       - no-new-privileges:true
     logging:
@@ -138,6 +180,8 @@ services:
   warp:
     image: caomingjun/warp:latest
     container_name: ytdlp-warp
+    profiles:
+      - warp
     restart: unless-stopped
     device_cgroup_rules:
       - 'c 10:200 rwm'
@@ -181,4 +225,5 @@ networks:
 
 # Named volumes
 volumes:
+  chrome-profile:
   warp-data:

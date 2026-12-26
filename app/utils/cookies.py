@@ -127,17 +127,58 @@ def _atomic_write_cookie_file(cookie_path: str, content: str) -> bool:
                 os.unlink(temp_out)
 
 
+def _matches_domain_suffix(domain: str, normalized_suffix: Optional[str]) -> bool:
+    """Return True if domain matches normalized_suffix (or if no filter is set)."""
+    if not normalized_suffix:
+        return True
+    dom = domain.lstrip(".").lower()
+    return dom == normalized_suffix or dom.endswith(f".{normalized_suffix}")
+
+
+def _build_domain_cookie_updates(
+    existing: Dict[CookieKey, CookieFields],
+    clean_values: Dict[str, str],
+    expires_epoch: int,
+    normalized_suffix: Optional[str],
+) -> Dict[CookieKey, CookieFields]:
+    """Compute Netscape cookie line updates restricted to normalized_suffix."""
+    updates: Dict[CookieKey, CookieFields] = {}
+    matched_names: set[str] = set()
+
+    for key, fields in existing.items():
+        if not _matches_domain_suffix(key[0], normalized_suffix):
+            continue
+        name = fields[5]
+        if name in clean_values:
+            matched_names.add(name)
+            exp = str(expires_epoch) if expires_epoch > 0 else fields[4]
+            updates[key] = (*fields[:4], exp, name, clean_values[name])
+
+    target_domains = (
+        (f".{normalized_suffix}",) if normalized_suffix else (".youtube.com", ".google.com")
+    )
+    default_exp = str(expires_epoch) if expires_epoch > 0 else "0"
+    for name, value in clean_values.items():
+        if name not in matched_names:
+            for dom in target_domains:
+                updates[(dom, "/", name)] = (dom, "TRUE", "/", "TRUE", default_exp, name, value)
+    return updates
+
+
 def update_netscape_cookie_values(
     cookie_path: str,
     rotated_values: Dict[str, str],
     expires_epoch: int = 0,
+    domain_suffix: Optional[str] = None,
 ) -> bool:
-    """Update named cookies (e.g. __Secure-1PSIDTS, SIDCC) across Google/YouTube domains.
+    """Update named cookies (e.g. __Secure-1PSIDTS, SIDCC) for matching domains.
 
     Args:
         cookie_path: Path to Netscape cookie file on disk.
         rotated_values: Mapping of cookie_name -> new non-empty value.
         expires_epoch: New expiration timestamp (0 preserves or sets session/future expiry).
+        domain_suffix: Optional domain filter (e.g. "youtube.com" or "google.com") so
+            domain-scoped session tokens are never overwritten across domains.
 
     Returns:
         True when at least one cookie changed and was written to disk.
@@ -145,6 +186,8 @@ def update_netscape_cookie_values(
     clean_values = {k: v for k, v in rotated_values.items() if k and v}
     if not clean_values or not os.path.isfile(cookie_path):
         return False
+
+    normalized_suffix = domain_suffix.lstrip(".").lower() if domain_suffix else None
 
     with _COOKIE_FILE_LOCK:
         try:
@@ -154,24 +197,9 @@ def update_netscape_cookie_values(
             return False
 
         existing = parse_netscape_cookies(original)
-        updates: Dict[CookieKey, CookieFields] = {}
-        matched_names: set[str] = set()
-
-        for key, fields in existing.items():
-            name = fields[5]
-            if name in clean_values:
-                matched_names.add(name)
-                exp = str(expires_epoch) if expires_epoch > 0 else fields[4]
-                updates[key] = (*fields[:4], exp, name, clean_values[name])
-
-        for name, value in clean_values.items():
-            if name not in matched_names:
-                exp = str(expires_epoch) if expires_epoch > 0 else "0"
-                secure = "TRUE" if name.startswith("__Secure-") else "TRUE"
-                for dom in (".youtube.com", ".google.com"):
-                    raw_dom = f"{_HTTPONLY_PREFIX}{dom}" if "PSID" in name else dom
-                    updates[(dom, "/", name)] = (raw_dom, "TRUE", "/", secure, exp, name, value)
-
+        updates = _build_domain_cookie_updates(
+            existing, clean_values, expires_epoch, normalized_suffix
+        )
         rendered, changed = _render_updated_netscape(original, updates)
         if not changed:
             return False
