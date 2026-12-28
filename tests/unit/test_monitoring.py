@@ -10,6 +10,7 @@ This module tests Task 10 implementation:
 import asyncio
 import copy
 import pickle
+from pathlib import Path
 from typing import Any, Dict
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -671,3 +672,94 @@ class TestHealthCheckWithYouTube:
             assert isinstance(response.body, bytes)
             body = response.body.decode()
             assert "youtube_connectivity" in body
+
+    @pytest.mark.asyncio
+    async def test_youtube_connectivity_triggers_sidecar_refresh_on_bot_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Health probe triggers cookie-refresher on bot-check and recovers on retry."""
+        from app.api.health import _check_youtube_connectivity, reset_youtube_connectivity_cache
+
+        reset_youtube_connectivity_cache()
+        cookie_file = tmp_path / "youtube.txt"
+        cookie_file.write_text("# Netscape HTTP Cookie File\n")
+
+        monkeypatch.setenv("APP_YOUTUBE_COOKIES_ON_DEMAND", "true")
+        monkeypatch.setenv("APP_YOUTUBE_COOKIE_REFRESHER_URL", "http://cookie-refresher:8085")
+        monkeypatch.setenv("APP_HEALTH_YOUTUBE_CACHE_TTL", "0")
+
+        bot_err = (
+            b"ERROR: [youtube] jNQXAC9IVRw: Sign in to confirm you\xe2\x80\x99re not a bot. "
+            b"Use --cookies for the authentication."
+        )
+        probe_results = [
+            (1, b"", bot_err),  # cookieless attempt
+            (1, b"", bot_err),  # stale-cookie attempt
+            (0, b"jNQXAC9IVRw\n", b""),  # retry after sidecar refresh
+        ]
+
+        refresh_resp = MagicMock(status_code=200)
+        refresh_resp.json.return_value = {"refreshed": True}
+        mock_http = MagicMock()
+        mock_http.__aenter__ = AsyncMock(return_value=mock_http)
+        mock_http.__aexit__ = AsyncMock(return_value=False)
+        mock_http.post = AsyncMock(return_value=refresh_resp)
+
+        mock_cookie_svc = MagicMock()
+        mock_cookie_svc._invalidate_cache = MagicMock()
+
+        with (
+            patch("app.api.health._get_youtube_cookie_file", return_value=str(cookie_file)),
+            patch(
+                "app.api.health._run_youtube_probe_once",
+                new=AsyncMock(side_effect=probe_results),
+            ) as mock_probe,
+            patch("app.api.health.httpx.AsyncClient", return_value=mock_http),
+            patch("app.main.get_cookie_service", return_value=mock_cookie_svc),
+        ):
+            result = await _check_youtube_connectivity()
+
+        assert result.status == "healthy"
+        assert mock_probe.await_count == 3
+        mock_http.post.assert_awaited_once_with(
+            "http://cookie-refresher:8085/refresh",
+            json={"force": True},
+        )
+        mock_cookie_svc._invalidate_cache.assert_called_once_with("youtube")
+
+    @pytest.mark.asyncio
+    async def test_youtube_connectivity_unhealthy_when_sidecar_refresh_declined(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Health probe stays unhealthy when sidecar declines cookie refresh."""
+        from app.api.health import _check_youtube_connectivity, reset_youtube_connectivity_cache
+
+        reset_youtube_connectivity_cache()
+        cookie_file = tmp_path / "youtube.txt"
+        cookie_file.write_text("# Netscape HTTP Cookie File\n")
+
+        monkeypatch.setenv("APP_YOUTUBE_COOKIES_ON_DEMAND", "false")
+        monkeypatch.setenv("APP_YOUTUBE_COOKIE_REFRESHER_URL", "http://cookie-refresher:8085")
+        monkeypatch.setenv("APP_HEALTH_YOUTUBE_CACHE_TTL", "0")
+
+        bot_err = b"ERROR: [youtube] jNQXAC9IVRw: Sign in to confirm you're not a bot."
+        refresh_resp = MagicMock(status_code=200)
+        refresh_resp.json.return_value = {"refreshed": False, "reason": "captcha_challenge"}
+        mock_http = MagicMock()
+        mock_http.__aenter__ = AsyncMock(return_value=mock_http)
+        mock_http.__aexit__ = AsyncMock(return_value=False)
+        mock_http.post = AsyncMock(return_value=refresh_resp)
+
+        with (
+            patch("app.api.health._get_youtube_cookie_file", return_value=str(cookie_file)),
+            patch(
+                "app.api.health._run_youtube_probe_once",
+                new=AsyncMock(return_value=(1, b"", bot_err)),
+            ) as mock_probe,
+            patch("app.api.health.httpx.AsyncClient", return_value=mock_http),
+        ):
+            result = await _check_youtube_connectivity()
+
+        assert result.status == "unhealthy"
+        assert mock_probe.await_count == 1
+        mock_http.post.assert_awaited_once()

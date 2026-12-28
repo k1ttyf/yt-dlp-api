@@ -12,6 +12,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Dict, Literal
 
+import httpx
 import structlog
 from fastapi import APIRouter, status
 from fastapi.responses import JSONResponse
@@ -213,6 +214,92 @@ async def _run_youtube_probe_once(raw_cmd: list[str], timeout: int) -> tuple[int
         raise
 
 
+def _get_cookie_refresher_url() -> str | None:
+    """Return the configured internal cookie-refresher base URL if valid."""
+    raw = (
+        os.environ.get("APP_YOUTUBE_COOKIE_REFRESHER_URL")
+        or os.environ.get("COOKIE_REFRESHER_URL")
+        or ""
+    ).strip()
+    if raw.startswith(("http://", "https://")):
+        return raw.rstrip("/")
+    return None
+
+
+def _is_cookie_auth_error(stderr: bytes) -> bool:
+    """Return True if yt-dlp stderr indicates stale cookies or a YouTube bot/login gate."""
+    lowered = stderr.decode(errors="replace").lower()
+    return (
+        "cookies are no longer valid" in lowered
+        or "rotated in the browser" in lowered
+        or "login_required" in lowered
+        or "sign in to confirm you" in lowered
+    )
+
+
+async def _refresh_youtube_cookies_via_sidecar() -> bool:
+    """Ask the internal cookie-refresher sidecar to mint fresh YouTube cookies."""
+    refresher_url = _get_cookie_refresher_url()
+    if not refresher_url:
+        return False
+
+    endpoint = f"{refresher_url}/refresh"
+    try:
+        async with httpx.AsyncClient(timeout=45.0, trust_env=False) as client:
+            resp = await client.post(endpoint, json={"force": True})
+        if resp.status_code != 200:
+            logger.warning(
+                "health_sidecar_cookie_refresh_http_error",
+                status_code=resp.status_code,
+            )
+            return False
+        data = resp.json()
+        refreshed = bool(data.get("refreshed"))
+        if refreshed:
+            try:
+                from app.main import get_cookie_service
+
+                cookie_service = get_cookie_service()
+                if hasattr(cookie_service, "_invalidate_cache"):
+                    cookie_service._invalidate_cache("youtube")
+            except RuntimeError:
+                pass
+            logger.info("health_sidecar_cookie_refresh_succeeded")
+        else:
+            logger.warning(
+                "health_sidecar_cookie_refresh_declined",
+                reason=data.get("reason"),
+            )
+        return refreshed
+    except Exception as e:
+        logger.warning("health_sidecar_cookie_refresh_failed", error=str(e))
+        return False
+
+
+async def _probe_youtube_with_recovery(test_url: str, timeout: int) -> tuple[int, bytes, bytes]:
+    """Run the YouTube connectivity probe, retrying with cookies and sidecar refresh on failure."""
+    initial_cmd = _build_youtube_probe_cmd(test_url, force_cookies=False)
+    returncode, stdout, stderr = await _run_youtube_probe_once(initial_cmd, timeout)
+
+    if (
+        returncode != 0
+        and "--cookies" not in initial_cmd
+        and _get_youtube_cookie_file() is not None
+    ):
+        authed_cmd = _build_youtube_probe_cmd(test_url, force_cookies=True)
+        returncode, stdout, stderr = await _run_youtube_probe_once(authed_cmd, timeout)
+
+    if (
+        returncode != 0
+        and _is_cookie_auth_error(stderr)
+        and await _refresh_youtube_cookies_via_sidecar()
+    ):
+        refreshed_cmd = _build_youtube_probe_cmd(test_url, force_cookies=True)
+        returncode, stdout, stderr = await _run_youtube_probe_once(refreshed_cmd, timeout)
+
+    return returncode, stdout, stderr
+
+
 async def _check_youtube_connectivity() -> ComponentHealth:
     """Check YouTube connectivity with a lightweight test.
 
@@ -236,16 +323,7 @@ async def _check_youtube_connectivity() -> ComponentHealth:
     test_url = f"https://www.youtube.com/watch?v={test_video_id}"
 
     try:
-        initial_cmd = _build_youtube_probe_cmd(test_url, force_cookies=False)
-        returncode, stdout, stderr = await _run_youtube_probe_once(initial_cmd, timeout)
-
-        if (
-            returncode != 0
-            and "--cookies" not in initial_cmd
-            and _get_youtube_cookie_file() is not None
-        ):
-            authed_cmd = _build_youtube_probe_cmd(test_url, force_cookies=True)
-            returncode, stdout, stderr = await _run_youtube_probe_once(authed_cmd, timeout)
+        returncode, stdout, stderr = await _probe_youtube_with_recovery(test_url, timeout)
 
         latency_ms = int((time.time() - start_time) * 1000)
 

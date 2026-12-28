@@ -153,9 +153,13 @@ class YouTubeProvider(VideoProvider):
 
     @staticmethod
     def _is_stale_cookie_error(error_msg: str) -> bool:
-        """Return True if yt-dlp warns that the supplied cookies were rotated/expired."""
+        """Return True if yt-dlp warns that the supplied cookies were rotated/expired or rejected."""
         lowered = error_msg.lower()
-        return "cookies are no longer valid" in lowered or "rotated in the browser" in lowered
+        return (
+            "cookies are no longer valid" in lowered
+            or "rotated in the browser" in lowered
+            or ("sign in to confirm you" in lowered and "not a bot" in lowered)
+        )
 
     @staticmethod
     def _strip_cookies_arg(cmd: List[str]) -> List[str]:

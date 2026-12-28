@@ -1846,3 +1846,64 @@ class TestCookiesOnDemandAndFallback:
             json={"force": True},
         )
         mock_cookie_service._invalidate_cache.assert_called_once_with("youtube")
+
+    @pytest.mark.asyncio
+    async def test_bot_gate_with_cookies_triggers_sidecar_refresh_and_retries(
+        self, tmp_path, mock_cookie_service
+    ):
+        """When authed yt-dlp hits bot-check (curly apostrophe), sidecar refreshes and retries."""
+        cookie_file = tmp_path / "youtube.txt"
+        cookie_file.write_text(
+            "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t1999999999\tSID\told\n"
+        )
+        mock_cookie_service._invalidate_cache = MagicMock()
+        provider = YouTubeProvider(
+            {
+                "cookie_path": str(cookie_file),
+                "cookies_on_demand": False,
+                "cookie_refresher_url": "http://cookie-refresher:8085",
+            },
+            mock_cookie_service,
+        )
+
+        bot_proc = AsyncMock(
+            returncode=1,
+            communicate=AsyncMock(
+                return_value=(
+                    b"",
+                    b"ERROR: [youtube] dQw4w9WgXcQ: Sign in to confirm you\xe2\x80\x99re not a bot.",
+                )
+            ),
+        )
+        ok_proc = AsyncMock(
+            returncode=0,
+            communicate=AsyncMock(
+                return_value=(json.dumps({"id": "dQw4w9WgXcQ", "title": "Refreshed"}).encode(), b"")
+            ),
+        )
+
+        refresh_resp = MagicMock(status_code=200)
+        refresh_resp.json.return_value = {"refreshed": True}
+        mock_http = MagicMock()
+        mock_http.__aenter__ = AsyncMock(return_value=mock_http)
+        mock_http.__aexit__ = AsyncMock(return_value=False)
+        mock_http.post = AsyncMock(return_value=refresh_resp)
+
+        with (
+            patch(
+                "asyncio.create_subprocess_exec",
+                side_effect=[bot_proc, ok_proc],
+            ) as mock_subprocess,
+            patch("app.providers.youtube.httpx.AsyncClient", return_value=mock_http),
+        ):
+            info = await provider.get_info("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+
+        assert info["title"] == "Refreshed"
+        assert mock_subprocess.call_count == 2
+        assert "--cookies" in mock_subprocess.call_args_list[0][0]
+        assert "--cookies" in mock_subprocess.call_args_list[1][0]
+        mock_http.post.assert_awaited_once_with(
+            "http://cookie-refresher:8085/refresh",
+            json={"force": True},
+        )
+        mock_cookie_service._invalidate_cache.assert_called_once_with("youtube")
