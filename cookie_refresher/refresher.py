@@ -321,10 +321,41 @@ class BrowserCookieRefresher:
         return False
 
     @staticmethod
+    def _is_youtube_host(url: str) -> bool:
+        """Return True if URL points to a main YouTube web page (excluding accounts.youtube.com)."""
+        host = (urlparse(url).hostname or "").lower()
+        return host in ("www.youtube.com", "youtube.com", "m.youtube.com")
+
+    @staticmethod
     def _is_post_login_redirect(url: str) -> bool:
-        """Return True if Google has redirected past the password/2FA stage."""
-        markers = ("youtube.com", "myaccount.google.com", "/speedbump/", "/signin/v2/speedbump")
-        return any(marker in url for marker in markers)
+        """Return True if Google has redirected past the password/2FA stage.
+
+        Inspects parsed hostname and path only so ``?continue=https://www.youtube.com``
+        query parameters on ``accounts.google.com`` never trigger a false match.
+        """
+        if not url:
+            return False
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+        path = parsed.path or ""
+        if host in ("www.youtube.com", "youtube.com", "m.youtube.com", "myaccount.google.com"):
+            return True
+        if host == "accounts.google.com" and "/speedbump" in path:
+            return True
+        return False
+
+    @staticmethod
+    def _youtube_cookie_fingerprint(cookies: list[Dict[str, Any]]) -> frozenset[tuple[str, str]]:
+        """Build a snapshot of YouTube cookie (name, value) pairs to detect fresh auth cookies."""
+        pairs: set[tuple[str, str]] = set()
+        for cookie in cookies:
+            domain = str(cookie.get("domain", "")).lstrip(".").lower()
+            if domain == "youtube.com" or domain.endswith(".youtube.com"):
+                name = str(cookie.get("name", ""))
+                value = str(cookie.get("value", ""))
+                if name and value:
+                    pairs.add((name, value))
+        return frozenset(pairs)
 
     async def _submit_totp_code(self, session: CDPSession) -> Optional[str]:
         """Compute and enter the 6-digit Google Authenticator code."""
@@ -337,18 +368,45 @@ class BrowserCookieRefresher:
         await asyncio.sleep(0.4)
         if not await session.click_selector("#totpNext button, #totpNext"):
             await session.press_enter()
-        await asyncio.sleep(4.0)
+        await asyncio.sleep(2.0)
         return None
 
-    async def _complete_post_password_step(self, session: CDPSession) -> Optional[str]:
+    async def _has_fresh_youtube_cookies(
+        self,
+        session: CDPSession,
+        initial_yt_fingerprint: frozenset[tuple[str, str]],
+    ) -> bool:
+        """Return True if browser now holds YouTube auth cookies different from pre-login ones."""
+        cookies = await session.get_all_cookies()
+        if not has_youtube_auth_cookies(cookies):
+            return False
+        return self._youtube_cookie_fingerprint(cookies) != initial_yt_fingerprint
+
+    async def _maybe_switch_challenge_to_totp(
+        self,
+        session: CDPSession,
+        current_url: str,
+        already_tried: bool,
+    ) -> bool:
+        """Try switching a generic Google 2FA challenge screen to Authenticator once."""
+        if already_tried or "challenge" not in current_url or not self.config.google_totp_secret:
+            return already_tried
+        return await self._try_switch_to_authenticator(session)
+
+    async def _complete_post_password_step(
+        self,
+        session: CDPSession,
+        initial_yt_fingerprint: frozenset[tuple[str, str]],
+    ) -> Optional[str]:
         """Handle 2-Step Verification TOTP prompt or redirect after password submission.
 
         Returns:
             None on success, or an error/gate reason string on failure.
         """
         tried_switcher = False
-        for _ in range(22):
-            await asyncio.sleep(0.8)
+        totp_submitted = False
+        for _ in range(30):
+            await asyncio.sleep(1.0)
             gate = await self._detect_manual_gate(session)
             if gate:
                 return gate
@@ -357,13 +415,17 @@ class BrowserCookieRefresher:
             if self._is_post_login_redirect(current_url):
                 return None
 
-            if await session.get_element_center(TOTP_INPUT_SELECTOR) is not None:
-                return await self._submit_totp_code(session)
+            if not totp_submitted and await session.get_element_center(TOTP_INPUT_SELECTOR):
+                totp_err = await self._submit_totp_code(session)
+                if totp_err is not None:
+                    return totp_err
+                totp_submitted = True
+                continue
 
-            if not tried_switcher and "challenge" in current_url and self.config.google_totp_secret:
-                tried_switcher = await self._try_switch_to_authenticator(session)
-
-            if has_youtube_auth_cookies(await session.get_all_cookies()):
+            tried_switcher = await self._maybe_switch_challenge_to_totp(
+                session, current_url, tried_switcher
+            )
+            if await self._has_fresh_youtube_cookies(session, initial_yt_fingerprint):
                 return None
 
         return "post_login_verification_timeout"
@@ -379,6 +441,8 @@ class BrowserCookieRefresher:
         if self._is_login_on_cooldown():
             return "login_cooldown_active_manual_login_recommended"
 
+        initial_yt_fingerprint = self._youtube_cookie_fingerprint(await session.get_all_cookies())
+
         logger.info("chromium_google_login_starting")
         await session.navigate(GOOGLE_YOUTUBE_LOGIN_URL, settle_seconds=2.5)
 
@@ -392,11 +456,16 @@ class BrowserCookieRefresher:
         if not await self._submit_password_step(session, self.config.google_password):
             return await self._detect_manual_gate(session) or "password_step_failed"
 
-        post_err = await self._complete_post_password_step(session)
+        post_err = await self._complete_post_password_step(session, initial_yt_fingerprint)
         if post_err:
             return post_err
 
-        await session.navigate(YOUTUBE_HOME_URL, settle_seconds=4.0)
+        current_url = str(await session.evaluate("location.href") or "")
+        if self._is_youtube_host(current_url):
+            await asyncio.sleep(2.5)
+        else:
+            await session.navigate(YOUTUBE_HOME_URL, settle_seconds=4.0)
+
         await self._handle_youtube_consent_if_needed(session)
         if await self._is_youtube_logged_in(session):
             logger.info("chromium_google_login_succeeded")

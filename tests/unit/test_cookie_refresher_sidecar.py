@@ -304,3 +304,123 @@ class TestBrowserCookieRefresherFlow:
         assert result == {"refreshed": False, "reason": "captcha_challenge"}
         assert refresher.manual_login_required is True
         session.focus_and_type.assert_not_called()
+
+    def test_is_post_login_redirect_ignores_continue_query_and_setsid(self) -> None:
+        """Query string ?continue=...youtube.com and SetSID hop must not abort login early."""
+        assert (
+            BrowserCookieRefresher._is_post_login_redirect(
+                "https://accounts.google.com/v3/signin/challenge/pwd"
+                "?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F%3Fhl%3Den"
+            )
+            is False
+        )
+        assert (
+            BrowserCookieRefresher._is_post_login_redirect(
+                "https://accounts.google.com/v3/signin/challenge/totp"
+                "?continue=https://www.youtube.com/?hl=en"
+            )
+            is False
+        )
+        assert (
+            BrowserCookieRefresher._is_post_login_redirect(
+                "https://accounts.youtube.com/accounts/SetSID?ssdc=1"
+            )
+            is False
+        )
+        assert BrowserCookieRefresher._is_post_login_redirect("https://www.youtube.com/?hl=en")
+        assert BrowserCookieRefresher._is_post_login_redirect("https://myaccount.google.com/")
+        assert BrowserCookieRefresher._is_post_login_redirect(
+            "https://accounts.google.com/signin/v2/speedbump/passkey"
+        )
+
+    @staticmethod
+    def _build_setsid_login_session(
+        stale_cookies: list[dict[str, object]],
+        fresh_cookies: list[dict[str, object]],
+        typed_inputs: list[tuple[str, str]],
+    ) -> MagicMock:
+        """Build a mocked CDP session simulating ?continue=youtube.com, TOTP, and SetSID hop."""
+        stage = {"step": "initial", "setsid_polls": 0}
+        stage_urls = {
+            "initial": (
+                "https://accounts.google.com/v3/signin/identifier"
+                "?continue=https%3A%2F%2Fwww.youtube.com%2F%3Fhl%3Den"
+            ),
+            "totp_prompt": (
+                "https://accounts.google.com/v3/signin/challenge/totp"
+                "?continue=https%3A%2F%2Fwww.youtube.com%2F%3Fhl%3Den"
+            ),
+            "logged_in": "https://www.youtube.com/?hl=en",
+        }
+
+        async def fake_focus_and_type(selector: str, text: str) -> bool:
+            typed_inputs.append((selector, text))
+            if "password" in selector:
+                stage["step"] = "totp_prompt"
+            elif "totp" in selector:
+                stage["step"] = "setsid_1"
+            return True
+
+        async def fake_center(selector: str) -> tuple[float, float] | None:
+            return (
+                None if ("totp" in selector and stage["step"] != "totp_prompt") else (100.0, 100.0)
+            )
+
+        async def fake_eval(expr: str) -> object:
+            if "LOGGED_IN" in expr:
+                return stage["step"] == "logged_in"
+            if "location.href" not in expr:
+                return None
+            if stage["step"] == "setsid_1":
+                stage["step"] = "logged_in"
+                return "https://accounts.youtube.com/accounts/SetSID?ssdc=1"
+            return stage_urls[str(stage["step"])]
+
+        session = MagicMock()
+        session.navigate = AsyncMock()
+        session.close = AsyncMock()
+        session.press_enter = AsyncMock()
+        session.click_selector = AsyncMock(return_value=False)
+        session.focus_and_type = AsyncMock(side_effect=fake_focus_and_type)
+        session.get_element_center = AsyncMock(side_effect=fake_center)
+        session.get_all_cookies = AsyncMock(
+            side_effect=lambda: fresh_cookies if stage["step"] == "logged_in" else stale_cookies
+        )
+        session.evaluate = AsyncMock(side_effect=fake_eval)
+        return session
+
+    @pytest.mark.asyncio
+    async def test_auto_login_waits_past_continue_url_and_stale_cookies_until_setsid_finishes(
+        self, tmp_path: Path
+    ) -> None:
+        """Stale pre-login cookies and ?continue=youtube.com URL do not skip TOTP or SetSID."""
+        cookie_out = tmp_path / "youtube.txt"
+        stale_cookies = [
+            {**c, "value": f"stale-{c['value']}"} for c in self._authenticated_cookies()
+        ]
+        typed_inputs: list[tuple[str, str]] = []
+        session = self._build_setsid_login_session(
+            stale_cookies, self._authenticated_cookies(), typed_inputs
+        )
+
+        cfg = RefresherConfig(
+            cookie_path=str(cookie_out),
+            google_email="bot@example.com",
+            google_password="test-password",
+            google_totp_secret="JBSWY3DPEHPK3PXP",
+            api_reload_url=None,
+            min_force_interval_seconds=0,
+        )
+
+        async def factory():
+            return session
+
+        refresher = BrowserCookieRefresher(cfg, session_factory=factory)
+        with patch("cookie_refresher.refresher.asyncio.sleep", new=AsyncMock()):
+            result = await refresher.refresh_once(force=True)
+
+        assert result["refreshed"] is True
+        assert any("totp" in sel for sel, _ in typed_inputs)
+        written = cookie_out.read_text()
+        assert "psid-ok" in written
+        assert "stale-psid-ok" not in written
