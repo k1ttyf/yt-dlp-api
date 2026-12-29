@@ -95,7 +95,7 @@ services:
       - ./logs:/app/logs
 
     # Health check: Uses HEALTHCHECK from Dockerfile for consistency
-    # (Dockerfile uses $APP_SERVER_PORT variable, 30s interval, 10s start_period)
+    # (Dockerfile uses $APP_SERVER_PORT variable, 5m interval, 60s timeout, 10s start_period)
 
     # Resource limits (Req 32, 43)
     # Using docker-compose v2 compatible keys (deploy.resources is Swarm-only)

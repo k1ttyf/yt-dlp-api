@@ -97,10 +97,12 @@ COPY --chown=appuser:appuser requirements.txt /app/requirements.txt
 USER appuser
 
 # Health check configuration (Req 41)
-# Probes /liveness every 30 seconds so Docker and autoheal restart hung
-# containers without hitting YouTube 2,880 times/day and burning cookies.
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD curl --fail --silent --show-error --max-time 4 http://localhost:${APP_SERVER_PORT}/liveness || exit 1
+# Probes /health every 5 minutes (YouTube connectivity is cached for 30m by
+# default via APP_HEALTH_YOUTUBE_CACHE_TTL). Timeout sits above a cold probe
+# and cookie retry/refresh; curl's --max-time sits below Docker's --timeout so
+# curl exits cleanly instead of being orphaned when Docker kills the shell.
+HEALTHCHECK --interval=5m --timeout=60s --start-period=10s --retries=3 \
+    CMD curl --fail --silent --show-error --max-time 55 http://localhost:${APP_SERVER_PORT}/health || exit 1
 
 # Expose the API port (default 8000)
 EXPOSE 8000
