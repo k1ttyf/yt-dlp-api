@@ -5,7 +5,7 @@ configuration validation to ensure the system is properly initialized
 before accepting requests.
 
 Implements requirements:
-- Req 10: JavaScript Challenge Resolution (Node.js >= 20)
+- Req 10: JavaScript Challenge Resolution (Node.js >= MIN_NODEJS_VERSION)
 - Req 21: Node.js Runtime Configuration (--js-runtimes flag)
 - Req 22: Output Directory Management
 - Req 23: Cookie Directory Management
@@ -20,8 +20,9 @@ from typing import Any, Dict, List, Optional
 
 import structlog
 
-from app.core.checks import check_ffmpeg, check_nodejs, check_ytdlp
+from app.core.checks import MIN_NODEJS_VERSION, check_ffmpeg, check_nodejs, check_ytdlp
 from app.core.config import Config
+from app.utils.environment import ytdlp_config_file
 
 logger = structlog.get_logger(__name__)
 
@@ -77,7 +78,7 @@ class StartupValidator:
     """Validates system components at startup.
 
     This class performs comprehensive startup validation:
-    - External binaries: yt-dlp, ffmpeg, Node.js >= 20
+    - External binaries: yt-dlp, ffmpeg, Node.js >= MIN_NODEJS_VERSION
     - Storage: output directory creation and write permissions
     - Cookies: file existence and format validation
     - yt-dlp configuration: Node.js runtime setup
@@ -87,7 +88,7 @@ class StartupValidator:
     """
 
     # Minimum Node.js version required for JavaScript challenge resolution
-    MIN_NODEJS_VERSION = 20
+    MIN_NODEJS_VERSION = MIN_NODEJS_VERSION
 
     # Components that must be available even in degraded mode
     # In test mode, ytdlp is not critical as we use mock executor
@@ -272,9 +273,9 @@ class StartupValidator:
         )
 
     async def check_nodejs(self) -> ComponentCheckResult:
-        """Check Node.js availability and version >= 20.
+        """Check Node.js availability and version >= MIN_NODEJS_VERSION.
 
-        This is a CRITICAL check - Node.js >= 20 is required for
+        This is a CRITICAL check - a Node.js that yt-dlp accepts is required for
         JavaScript challenge resolution (Req 10).
 
         Returns:
@@ -303,13 +304,30 @@ class StartupValidator:
     async def check_storage(self) -> ComponentCheckResult:
         """Check storage directory availability and permissions.
 
-        This is a CRITICAL check - startup fails if storage is not writable.
+        This is a CRITICAL check - startup fails if storage is not writable, or if
+        it contains the yt-dlp configuration file.
         Creates the output directory if it doesn't exist.
 
         Returns:
             ComponentCheckResult with storage status.
         """
         output_dir = Path(self.config.storage.output_dir)
+
+        # Clients choose the file names there, and yt-dlp would read its options
+        # from a download
+        config_file = Path(os.path.abspath(ytdlp_config_file()))
+        parents = (*config_file.parents, *config_file.resolve().parents)
+        if output_dir.resolve() in [parent.resolve() for parent in parents]:
+            logger.error("storage_contains_ytdlp_config", path=str(output_dir))
+            return ComponentCheckResult(
+                name="storage",
+                passed=False,
+                critical=True,
+                message=(
+                    f"Output directory {output_dir} contains the yt-dlp configuration "
+                    f"file path ({config_file}), use a subdirectory instead"
+                ),
+            )
 
         try:
             # Create directory if it doesn't exist
@@ -530,14 +548,11 @@ class StartupValidator:
         Creates or updates the yt-dlp configuration file to include
         the --js-runtimes node flag (Req 21) and network hardening flags.
         """
-        xdg_config = os.environ.get("XDG_CONFIG_HOME", "")
-        config_dir = (
-            Path(xdg_config) / "yt-dlp" if xdg_config else Path.home() / ".config" / "yt-dlp"
-        )
-        config_file = config_dir / "config"
+        config_file = ytdlp_config_file()
 
         try:
-            config_dir.mkdir(parents=True, exist_ok=True)
+            # Create directory if it doesn't exist
+            config_file.parent.mkdir(parents=True, exist_ok=True)
             raw_existing = config_file.read_text() if config_file.exists() else ""
             user_content = self._strip_previous_managed_block(raw_existing)
 

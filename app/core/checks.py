@@ -5,7 +5,7 @@ dependencies like yt-dlp, ffmpeg, and Node.js. Used by both the
 startup validator and health check endpoints.
 
 Implements requirements:
-- Req 10: JavaScript Challenge Resolution (Node.js >= 20)
+- Req 10: JavaScript Challenge Resolution (Node.js >= MIN_NODEJS_VERSION)
 - Req 11: Health monitoring with component verification
 """
 
@@ -13,6 +13,8 @@ import asyncio
 import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from app.utils.environment import subprocess_env, ytdlp_command
 
 
 @dataclass
@@ -61,6 +63,7 @@ async def _run_binary_check(
             *command,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            env=subprocess_env(),
         )
         stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
 
@@ -114,7 +117,7 @@ async def check_ytdlp(timeout: float = 5.0) -> CheckResult:
 
     return await _run_binary_check(
         name="ytdlp",
-        command=["yt-dlp", "--version"],
+        command=[*ytdlp_command(), "--version"],
         timeout=timeout,
         parse_output=parse_version,
     )
@@ -144,11 +147,19 @@ async def check_ffmpeg(timeout: float = 5.0) -> CheckResult:
     )
 
 
-async def check_nodejs(min_version: int = 20, timeout: float = 5.0) -> CheckResult:
+# Oldest Node.js major that yt-dlp accepts as a JavaScript runtime
+# (NodeJsRuntime.MIN_SUPPORTED_VERSION in yt_dlp/utils/_jsruntime.py, 22 since
+# at least yt-dlp 2026.7.4). With an older one yt-dlp reports the runtime as
+# unsupported and solves no YouTube challenge, so accepting it here would
+# report healthy on a deployment that cannot extract formats.
+MIN_NODEJS_VERSION = 22
+
+
+async def check_nodejs(min_version: int = MIN_NODEJS_VERSION, timeout: float = 5.0) -> CheckResult:
     """Check Node.js availability and version.
 
     Args:
-        min_version: Minimum required major version (default: 20).
+        min_version: Minimum required major version (default: MIN_NODEJS_VERSION).
         timeout: Maximum time to wait for the check in seconds.
 
     Returns:

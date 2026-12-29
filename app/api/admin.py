@@ -7,12 +7,13 @@ from fastapi import APIRouter, Depends, HTTPException, status  # type: ignore[im
 from pydantic import BaseModel
 
 from app.api.health import reset_youtube_connectivity_cache
+from app.middleware.auth import require_api_key
 from app.providers.exceptions import CookieError
 from app.services.cookie_service import CookieService
 
 logger = structlog.get_logger(__name__)
 
-router = APIRouter(prefix="/api/v1/admin", tags=["admin"])
+router = APIRouter(prefix="/api/v1/admin", tags=["admin"], dependencies=[Depends(require_api_key)])
 
 
 class ProviderRequest(BaseModel):

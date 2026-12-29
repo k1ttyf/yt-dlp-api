@@ -122,6 +122,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # Configure logging
     configure_logging(config.logging.level, config.logging.format)
 
+    # Without an API key any value of X-API-Key would be accepted
+    config_service.validate()
+
     logger.info(
         "Configuration loaded",
         server_port=config.server.port,
@@ -224,7 +227,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             "cookie_refresher_url": config.providers.youtube.cookie_refresher_url,
             "retry_attempts": config.providers.youtube.retry_attempts,
             "retry_backoff": config.providers.youtube.retry_backoff,
-            "output_dir": config.storage.output_dir,  # For mock executor in test mode
+            "output_dir": config.storage.output_dir,
         }
         youtube_provider = YouTubeProvider(youtube_config, _cookie_service)
         _provider_manager.register_provider("youtube", youtube_provider, enabled=True)

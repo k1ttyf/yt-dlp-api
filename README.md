@@ -51,6 +51,9 @@ This starts four containers:
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements-dev.txt
+export APP_SECURITY_API_KEYS='["your-api-key"]'
+export APP_SECURITY_ALLOW_DEGRADED_START=true   # optional: start without cookies
+export APP_STORAGE_OUTPUT_DIR="$PWD/downloads"
 uvicorn app.main:app --reload
 ```
 
@@ -272,7 +275,7 @@ flowchart LR
     A --> V["Validation\nURL / format / template"]
     A --> Q["Job cache & queue\ndeduplication + concurrency"]
     Q --> W["Download worker\nretries + cancellation"]
-    W --> Y["yt-dlp subprocess\nffmpeg / Node.js 22 / curl-cffi"]
+    W --> Y["yt-dlp subprocess\nffmpeg / Node.js 24 / curl-cffi"]
     P["bgutil-provider\nPO Token sidecar :4416"] --> Y
     CR["cookie-refresher\nReal Chromium + TOTP + noVNC"] -->|cookies/youtube.txt| Y
     Y -->|on-demand /refresh| CR
@@ -288,7 +291,7 @@ Common `.env` / environment variables (full reference: [CONFIGURATION.md](CONFIG
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `API_KEY` / `APP_SECURITY_API_KEYS` | (required) | JSON array of API keys, e.g. `["key1", "key2"]` |
-| `ALLOW_DEGRADED_START` / `APP_SECURITY_ALLOW_DEGRADED_START` | `false` | Start without valid cookies |
+| `ALLOW_DEGRADED_START` / `APP_SECURITY_ALLOW_DEGRADED_START` | `false` | Start without valid cookies. Without API keys too, and then any key is accepted |
 | `APP_YOUTUBE_COOKIE_PATH` | `/app/cookies/youtube.txt` | Path to the Netscape cookie file |
 | `COOKIES_ON_DEMAND` / `APP_YOUTUBE_COOKIES_ON_DEMAND` | `true` (in `docker-compose.yml` / `config.yaml`) | Download public videos without cookies; retry with cookies only for 18+ / sign-in videos |
 | `COOKIE_REFRESHER_URL` / `APP_YOUTUBE_COOKIE_REFRESHER_URL` | `http://cookie-refresher:8085` | Internal URL of the Chromium `cookie-refresher` sidecar |
@@ -372,8 +375,8 @@ make check   # format, lint, types, security, tests
 ## System requirements
 
 - Python 3.11+ (local development)
-- Docker & Docker Compose (image includes `ffmpeg`, Node.js 22, `curl-cffi`, and `yt-dlp`)
-- 1 GB RAM / 2 CPU minimum
+- Docker & Docker Compose (image includes `ffmpeg`, Node.js 24, `curl-cffi`, and `yt-dlp`)
+- 1 GB RAM / 2 CPU minimum, see [DEPLOYMENT.md](DEPLOYMENT.md) for sizing tiers
 
 ## Legal note
 

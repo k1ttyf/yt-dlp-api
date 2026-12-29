@@ -68,6 +68,11 @@ class StorageConfig(BaseConfigSection):
 
     model_config = SettingsConfigDict(env_prefix="APP_STORAGE_")
 
+    @field_validator("output_dir")
+    @classmethod
+    def default_empty_output_dir(cls, v: str) -> str:
+        return v or "/app/downloads"
+
     @field_validator("cleanup_threshold")
     @classmethod
     def validate_threshold(cls, v: int) -> int:
@@ -338,8 +343,12 @@ class ConfigService:
             raise ValueError("Configuration not loaded. Call load() first.")
 
         # Additional validation logic
-        if not self._config.security.api_keys and not self._config.security.allow_degraded_start:
-            raise ValueError("At least one API key must be configured")
+        security = self._config.security
+        if not any(key.strip() for key in security.api_keys) and not security.allow_degraded_start:
+            raise ValueError(
+                "At least one API key must be configured: set APP_SECURITY_API_KEYS, or "
+                "APP_SECURITY_ALLOW_DEGRADED_START=true to start without authentication"
+            )
 
         return True
 

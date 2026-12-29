@@ -227,6 +227,26 @@ class TestCheckNodejs:
             assert result.error is None
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "version,available",
+        [(b"v20.20.2", False), (b"v21.7.3", False), (b"v22.0.0", True), (b"v24.24.0", True)],
+    )
+    async def test_default_minimum_is_the_one_ytdlp_accepts(
+        self, version: bytes, available: bool
+    ) -> None:
+        """Without an explicit minimum, a Node.js that yt-dlp refuses is refused."""
+        with patch("asyncio.create_subprocess_exec") as mock_subprocess:
+            mock_proc = AsyncMock()
+            mock_proc.returncode = 0
+            mock_proc.communicate = AsyncMock(return_value=(version, b""))
+            mock_subprocess.return_value = mock_proc
+
+            result = await check_nodejs()
+
+            assert result.available is available
+            assert StartupValidator.MIN_NODEJS_VERSION == 22
+
+    @pytest.mark.asyncio
     async def test_nodejs_version_too_old(self) -> None:
         """Test Node.js check with version < 20."""
         with patch("asyncio.create_subprocess_exec") as mock_subprocess:
@@ -331,6 +351,23 @@ class TestStartupValidatorChecks:
             assert result.version == "v20.10.0"
 
     @pytest.mark.asyncio
+    async def test_check_nodejs_refuses_a_node_ytdlp_refuses(
+        self, validator: StartupValidator
+    ) -> None:
+        """The startup check itself, not a mock of it, turns Node.js 20 down."""
+        with patch("asyncio.create_subprocess_exec") as mock_subprocess:
+            mock_proc = AsyncMock()
+            mock_proc.returncode = 0
+            mock_proc.communicate = AsyncMock(return_value=(b"v20.20.2", b""))
+            mock_subprocess.return_value = mock_proc
+
+            result = await validator.check_nodejs()
+
+            assert result.passed is False
+            assert result.critical is True
+            assert result.message is not None and "22" in result.message
+
+    @pytest.mark.asyncio
     async def test_check_nodejs_version_too_old(self, validator: StartupValidator) -> None:
         """Test check_nodejs with version below minimum."""
         mock_check = AsyncMock(
@@ -401,6 +438,46 @@ class TestStorageValidation:
             assert result.critical is True
             assert result.message is not None
             assert "cannot write" in result.message.lower()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "output,passed", [("", False), (".config", False), ("downloads", True)]
+    )
+    async def test_storage_refuses_directory_with_ytdlp_config(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, output: str, passed: bool
+    ) -> None:
+        """Test the output directory cannot hold the yt-dlp configuration file."""
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / ".config"))
+        config = Config(
+            security=SecurityConfig(api_keys=["test"]),
+            storage=StorageConfig(output_dir=str(tmp_path / output)),
+        )
+
+        result = await StartupValidator(config).check_storage()
+
+        assert result.passed is passed
+        assert result.critical is True
+        assert passed or "yt-dlp configuration" in str(result.message)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("output,passed", [("home", False), ("store", False), ("dl", True)])
+    async def test_storage_follows_links_to_ytdlp_config(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, output: str, passed: bool
+    ) -> None:
+        """Test a linked configuration directory counts in both places."""
+        for name in ("home", "store/dotfiles", "dl"):
+            (tmp_path / name).mkdir(parents=True)
+        (tmp_path / "home" / ".config").symlink_to(tmp_path / "store" / "dotfiles")
+        (tmp_path / "link").symlink_to(tmp_path / output)
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "home" / ".config"))
+        config = Config(
+            security=SecurityConfig(api_keys=["test"]),
+            storage=StorageConfig(output_dir=str(tmp_path / "link")),
+        )
+
+        result = await StartupValidator(config).check_storage()
+
+        assert result.passed is passed
 
 
 class TestCookieValidation:

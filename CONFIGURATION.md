@@ -85,7 +85,7 @@ storage:
 
 | Field | Type | Default | Env Variable | Validation |
 |-------|------|---------|--------------|------------|
-| `output_dir` | string | `/app/downloads` | `APP_STORAGE_OUTPUT_DIR` | Valid writable path |
+| `output_dir` | string | `/app/downloads` | `APP_STORAGE_OUTPUT_DIR` | Writable path, not one that contains the yt-dlp configuration file (such as the home directory) |
 | `cookie_dir` | string | `/app/cookies` | `APP_STORAGE_COOKIE_DIR` | Valid readable path |
 | `cleanup_age` | integer | `24` | `APP_STORAGE_CLEANUP_AGE` | >= 1 |
 | `cleanup_threshold` | integer | `80` | `APP_STORAGE_CLEANUP_THRESHOLD` | 1-100 |
@@ -155,6 +155,29 @@ templates:
 
 See [yt-dlp output template](https://github.com/yt-dlp/yt-dlp#output-template) for full list.
 
+The `output_template` of a download request accepts a subset of that syntax, so
+that a file cannot leave the output directory:
+
+- fields such as `%(title)s`, `%(title,id)s`, `%(uploader|unknown)s`,
+  `%(upload_date>%Y)s`, `%(playlist_index)03d` and `%(title).100B`: one or more
+  metadata names, then an optional date format, then an optional default
+- directories made of one plain field (`%(uploader)s/`, `%(upload_date>%Y)s/`)
+  or containing a character other than dots and spaces (`by %(uploader)s/`)
+- a file name that ends with `.%(ext)s`, or is one plain field, or contains a
+  character other than dots, dashes and spaces
+- `%%` for a percent sign
+
+A plain field has an `s` or `d` conversion without truncation. Its date format,
+if any, includes `%Y`, `%m` or `%d`, and its default, if any, a letter or digit.
+A directory or file name made of one field becomes `_` when its value is empty
+or only has dots, dashes, underscores and blanks.
+
+Everything else is refused with `INVALID_TEMPLATE`, in particular absolute
+paths, `..`, `$`, a leading `~`, a `word:` prefix, conversions other than `s`,
+`d`, `f`, `B`, `S`, `U` and `D`, and, inside the parentheses, `&`, `/`, a `.` or
+arithmetic on the field name, and the names of fields that carry request data
+(such as `cookies`, `http_headers` and `formats`).
+
 ### Providers Configuration
 
 Video provider settings.
@@ -209,7 +232,7 @@ Authentication and CORS settings.
 ```yaml
 security:
   api_keys: []                 # List of valid API keys
-  allow_degraded_start: false  # Start without cookies
+  allow_degraded_start: false  # Start without cookies or API keys
   cors_origins: ["*"]          # Allowed CORS origins
 ```
 
@@ -220,7 +243,9 @@ security:
 | `cors_origins` | list[string] | `["*"]` | `APP_SECURITY_CORS_ORIGINS` | JSON array of origins |
 
 **Security Notes:**
-- `api_keys` must be set unless `allow_degraded_start: true`
+- The service does not start without an API key, unless `allow_degraded_start: true`.
+  With that setting and an empty list, it accepts any value of `X-API-Key`: always set
+  a key if others can reach the service
 - API keys should be 32+ characters for security
 - Use specific CORS origins in production instead of `*`
 
@@ -330,7 +355,7 @@ storage:
 ### High Security Environment
 
 ```yaml
-security:
+security:                    # API keys from APP_SECURITY_API_KEYS
   cors_origins: ["https://app.example.com"]
   allow_degraded_start: false
 
@@ -366,16 +391,25 @@ rate_limiting:
 
 ### "At least one API key must be configured"
 
-**Cause:** `security.api_keys` is empty and `allow_degraded_start` is false.
+**Cause:** `security.api_keys` is empty, or holds only blank strings, and
+`allow_degraded_start` is false.
 
 **Fix:**
 ```bash
 # Via environment
 export APP_SECURITY_API_KEYS='["your-api-key"]'
 
-# Or enable degraded start for testing
+# Or, for local testing only, start without authentication
 export APP_SECURITY_ALLOW_DEGRADED_START=true
 ```
+
+### "Output directory ... contains the yt-dlp configuration file path"
+
+**Cause:** `storage.output_dir` is the home directory of the service user, or another
+directory above `.config/yt-dlp`. A download could create that file, and yt-dlp would
+read its options from it.
+
+**Fix:** use a subdirectory, for example `~/downloads` written as an absolute path.
 
 ### "cleanup_threshold must be between 1 and 100"
 

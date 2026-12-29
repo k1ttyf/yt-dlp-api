@@ -7,6 +7,144 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.9] - 2026-12-26
+
+The API key is now required everywhere the documentation says so. Upgrading is
+recommended for all deployments.
+
+### Security
+
+- `/api/v1/admin/validate-cookie` and `/api/v1/admin/reload-cookie` answered
+  requests without an API key, in every earlier version. Anyone who could reach
+  the service could start yt-dlp processes without a rate limit, and read the
+  state and the path of the cookie file, not its content. They now answer 401
+- With no API key configured the service started and accepted any non-empty
+  `X-API-Key`. It now stops at startup with an error, also when the list holds
+  only blank strings. `APP_SECURITY_ALLOW_DEGRADED_START=true` still starts it
+  without a key, for local testing
+
+### Changed
+
+- The service does not start if the output directory contains the yt-dlp
+  configuration file of the service user, for example when it is the home
+  directory: a download could create that file. Use a subdirectory
+
+## [0.2.8] - 2026-12-26
+
+Completes the hardening of 0.2.7. Upgrading is recommended for all deployments.
+
+### Security
+
+- yt-dlp reads its options only from the command and from the configuration file
+  of the service user (`~/.config/yt-dlp/config`, or the same path under
+  `XDG_CONFIG_HOME`). It also looked in the output directory, where clients
+  choose the file names, so a download could stop the following ones
+
+### Changed
+
+- The other yt-dlp configuration files, such as `/etc/yt-dlp.conf` and
+  `~/yt-dlp.conf`, are no longer read. Move their options to the file above
+- The service passes `--js-runtimes node` in the command, so that file does not
+  need it
+
+## [0.2.7] - 2026-12-26
+
+Security release for every earlier version. Upgrading is recommended for all
+deployments. If you gave API keys to clients you do not fully trust, after
+upgrading rotate the API keys, the webhook secret and any other secret passed to
+the service as an environment variable.
+
+### Security
+
+- A client with a valid API key could use the `output_template` of a download
+  request to write files outside the output directory and to read settings of
+  the service, API keys included. Templates are now limited to the syntax
+  listed in `CONFIGURATION.md`, and anything else is refused with
+  `INVALID_TEMPLATE`
+- yt-dlp no longer receives the `APP_*` environment variables
+- A download that ends up outside the output directory fails, and its path is
+  not returned
+
+### Changed
+
+- Templates that use the less common yt-dlp syntax are refused, for example
+  `%(series&{} - |)s`, a text such as `Live:` at the start, or a file name
+  of several fields separated only by dots, dashes or spaces, without
+  `.%(ext)s`. See `CONFIGURATION.md`
+- `SECURITY.md` names 0.2.x as the supported series
+
+### Fixed
+
+- An empty `APP_STORAGE_OUTPUT_DIR`, or one starting with `~`, meant one
+  directory for the downloads and another for the automatic cleanup. An empty
+  value now means the default, and `~` is not expanded
+
+## [0.2.6] - 2026-12-26
+
+Fix release. Downloads now land in the configured output directory (#127), the
+image ships a Node.js that yt-dlp accepts, so YouTube's JavaScript challenges
+are solved, and the weekly image build works after three failed Mondays,
+so the rolling `weekly` tag follows yt-dlp releases as before. The API surface
+is unchanged. Deployments that run outside the image need Node.js 22 or newer.
+
+### Changed
+
+- Runtime dependencies: fastapi 0.141.1 (from 0.139.2), uvicorn 0.52.1 (from
+  0.51.0)
+- Dev toolchain: flake8-simplify 0.30.0, pre-commit 4.6.1
+- CI actions: checkout v7, setup-python v7, build-push-action v7
+- yt-dlp is pinned at 2026.12.12 (from 2026.7.4), which brings `yt-dlp-ejs`
+  0.9.0 through its `default` extra, and `curl_cffi` at 0.17.0 (from 0.15.0),
+  the version yt-dlp's own `pin-curl-cffi` extra names for that release.
+  Release images had been shipping a five-month-old yt-dlp
+
+### Fixed
+
+- The weekly image build had been failing since 2026-12-07, so the rolling
+  `weekly` tag stopped receiving new yt-dlp releases. `yt-dlp-ejs` was pinned
+  twice: by yt-dlp itself, whose `default` extra requires the exact version
+  each release was built against, and by a line of our own. The weekly
+  refresh rewrites only the yt-dlp line, so the first yt-dlp release that
+  moved to a newer `yt-dlp-ejs` made the two disagree and pip refused to
+  install. Our line is gone: the scripts now follow the yt-dlp pin by
+  construction, in release builds and in the weekly refresh alike, and the
+  container smoke test fails if an image ships without them
+- Downloads ignored `APP_STORAGE_OUTPUT_DIR`: the yt-dlp command never
+  received the configured directory, so every file was written to the process
+  working directory (`/app` in the image) and the job reported that path. A
+  volume mounted on the output directory stayed empty, and the files sat
+  outside the reach of the automatic cleanup. The directory is now passed to
+  yt-dlp with `--paths`. Files downloaded by earlier versions stay in the
+  container's writable layer until the container is recreated (#127). Because
+  downloads now land where the automatic cleanup looks, it applies to them:
+  when the disk holding the output directory is at least 80% full, files older
+  than 24 hours are deleted. To keep them longer, raise
+  `APP_STORAGE_CLEANUP_AGE` (hours) or `APP_STORAGE_CLEANUP_THRESHOLD`
+  (percent)
+- Test mode hid the bug above: the mock executor wrote into the configured
+  directory by itself, whatever the command said. It now writes into the
+  directory the command names, and into the working directory when the
+  command names none, like the real binary
+- The image shipped Node.js 20, which yt-dlp does not accept as a
+  JavaScript runtime (it requires 22 or newer, at least since 2026.7.4). yt-dlp
+  then reported the runtime as unsupported and solved no YouTube challenge:
+  anonymous sessions fell back to a client that still works with fewer
+  formats, while a session with logged-in cookies could be left with no
+  audio or video formats at all. Nothing said so: the startup check and
+  `/health` accepted Node.js 20 and reported healthy. The image now ships
+  Node.js 24, the application requires 22, and the container smoke test asks
+  yt-dlp itself whether it accepts the runtime. Outside the image, an
+  installation on Node.js 20 or 21 now fails the startup check and does not
+  start unless `APP_SECURITY_ALLOW_DEGRADED_START=true`
+- In test mode, a download with `include_subtitles` failed: the mock took any
+  command with `--write-subs` for a transcript request
+
+### Security
+
+- black 26.10.1 (from 26.5.1), closing the advisory on its GitHub Action
+  installing an unvalidated `required-version` from `pyproject.toml`. Dev
+  dependency only: black is not in the image
+
 ## [0.2.5] - 2026-11-27
 
 Container fix release. Long-running containers no longer accumulate zombie
@@ -421,7 +559,11 @@ Initial MVP release of yt-dlp REST API.
 - Trivy security scan passed (0 critical vulnerabilities)
 - Fixed CVE-2024-47874 (DoS vulnerability in starlette) by upgrading FastAPI to 0.115.6
 
-[Unreleased]: https://github.com/fvadicamo/yt-dlp-api/compare/v0.2.5...HEAD
+[Unreleased]: https://github.com/fvadicamo/yt-dlp-api/compare/v0.2.9...HEAD
+[0.2.9]: https://github.com/fvadicamo/yt-dlp-api/compare/v0.2.8...v0.2.9
+[0.2.8]: https://github.com/fvadicamo/yt-dlp-api/compare/v0.2.7...v0.2.8
+[0.2.7]: https://github.com/fvadicamo/yt-dlp-api/compare/v0.2.6...v0.2.7
+[0.2.6]: https://github.com/fvadicamo/yt-dlp-api/compare/v0.2.5...v0.2.6
 [0.2.5]: https://github.com/fvadicamo/yt-dlp-api/compare/v0.2.4...v0.2.5
 [0.2.4]: https://github.com/fvadicamo/yt-dlp-api/compare/v0.2.3...v0.2.4
 [0.2.3]: https://github.com/fvadicamo/yt-dlp-api/compare/v0.2.2...v0.2.3

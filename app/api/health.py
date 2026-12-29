@@ -22,6 +22,7 @@ from app.api.schemas import ComponentHealth, HealthResponse, LivenessResponse, R
 from app.core.checks import check_ffmpeg, check_nodejs, check_ytdlp
 from app.core.config import ConfigService
 from app.utils.cookies import exec_cookie_copy
+from app.utils.environment import subprocess_env, ytdlp_command
 
 
 def _is_test_mode() -> bool:
@@ -82,7 +83,7 @@ async def _check_ffmpeg() -> ComponentHealth:
 
 async def _check_nodejs() -> ComponentHealth:
     """Check Node.js availability and version."""
-    result = await check_nodejs(min_version=20)
+    result = await check_nodejs()
     if result.available:
         return ComponentHealth(status="healthy", version=result.version)
     return ComponentHealth(
@@ -174,7 +175,7 @@ def _get_youtube_cookie_file() -> str | None:
 def _build_youtube_probe_cmd(test_url: str, force_cookies: bool = False) -> list[str]:
     """Build the yt-dlp command for the YouTube connectivity probe."""
     cmd = [
-        "yt-dlp",
+        *ytdlp_command(),
         "--simulate",
         "--no-playlist",
         "--skip-download",
@@ -204,6 +205,7 @@ async def _run_youtube_probe_once(raw_cmd: list[str], timeout: int) -> tuple[int
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=subprocess_env(),
             )
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=float(timeout))
             return proc.returncode or 0, stdout, stderr
@@ -430,7 +432,7 @@ async def health_check() -> JSONResponse:
     Verifies all system components:
     - yt-dlp availability and version
     - ffmpeg availability and version
-    - Node.js >= 20 availability
+    - Node.js >= 22 availability (the oldest yt-dlp accepts)
     - Cookie file status
     - Storage availability
     - YouTube connectivity (timeouts.health_check, default 10s)

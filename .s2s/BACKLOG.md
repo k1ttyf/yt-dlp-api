@@ -1,6 +1,6 @@
 # yt-dlp-api Backlog
 
-**Updated**: 2026-08-05
+**Updated**: 2026-12-26
 **Format**: Single markdown file for tracking work items
 
 ---
@@ -38,61 +38,148 @@ with and without `-c pyproject.toml`). All four were measured on 2026-08-05:
 identical results on both sides, so no active defect, only the same shape that
 produced DEBT-003.
 
+**Added 2026-12-24**: dependabot does not read `.pre-commit-config.yaml`, so
+every bump of a dev tool leaves its hook pin behind. The v0.2.6 batch moved
+the black and flake8-simplify hooks together with their requirements; the
+others were already apart and still are: flake8-bugbear 24.1.17 against
+25.11.29, bandit 1.9.2 against 1.9.4, and in the mypy hook structlog 25.5.0
+against 26.1.0, fastapi 0.125.0 against 0.141.1 and both `types-*` stubs.
+
 **Acceptance Criteria**:
+- [ ] Remaining hook pins reconciled with the requirement files, or the
+      reason they differ written down
 - [ ] Decide whether the pre-commit mypy hook covers `tests/` or is documented
       as deliberately narrower than the gate
 - [ ] Hook's mypy version reconciled with `requirements-dev.txt`
 - [ ] Remaining Lint steps either routed through their make target or left
       duplicated on purpose, with the reason written down
 
-### DEBT-008: the unicode traversal test does not test unicode
+### TECH-009: a failed scheduled publish tells nobody
 
-**Status**: planned | **Created**: 2026-08-06
+**Status**: planned | **Created**: 2026-12-24
 
-**Context**: Surfaced closing DEBT-006 and deliberately left out of it, because
-the fix is a possible security change rather than a test change.
-`test_template.py::test_unicode_path_traversal` says it covers "various Unicode
-representations of `..`", but Python resolves `\uXXXX` escapes at parse time, so
-its two cases are the byte-identical string `"../etc/passwd"`. DEBT-006 made the
-test able to fail; it did not make it test what its name promises. Its sibling
-`test_security.py::test_unicode_normalization_attacks` is parametrized and has
-the same question mark over what its inputs actually are.
+**Context**: The weekly `Docker Publish` run failed on 2026-12-07, 12-14 and
+12-21 (BUG-008) and nothing surfaced it: the `weekly` tag simply stopped
+moving, and any deployment that follows it kept running the image of
+2026-11-30 while reporting healthy. The failure was found by reading the run
+list, three weeks late. The README badge turns red, and GitHub mails the
+workflow's last editor, but neither is a signal anyone was watching.
 
-**Measured on 2026-08-06**, calling `validate_template` directly:
-
-| input | `is_valid` | NFKC of input |
-|---|---|---|
-| `../etc/passwd` (ascii) | **False** | `../etc/passwd` |
-| `．．/etc/passwd` (U+FF0E) | **True** | `../etc/passwd` |
-| `․․/etc/passwd` (U+2024) | **True** | `../etc/passwd` |
-| `﹒﹒/etc/passwd` (U+FE52) | **True** | `../etc/passwd` |
-
-`validate_template` matches `PATH_TRAVERSAL_PATTERNS` against the raw string and
-never normalizes; `sanitize_filename` is the method that does NFKC.
-
-**Why that asymmetry matters here**: those are two different code paths, and the
-one an API client reaches is the raw one. `output_template` goes
-`download.py:125` (the only validation) → job params → `youtube.py:532`, which
-appends it to the yt-dlp argv as `-o` unchanged. `build_output_path` /
-`process_template`, which do sanitize, are not on that path.
-
-**What is NOT established, and must be measured before any fix**: that this is
-exploitable. A fullwidth `．．` is not `..` to any filesystem, so an escape needs
-something downstream to NFKC-normalize the path, and no evidence was found that
-yt-dlp or the filesystem does. The honest statement today is that a security
-check covers less than its test name claims, with unknown severity, and the
-repo's own rule applies: settle it against the built image and real yt-dlp, not
-by reasoning about it.
+The weekly tag exists so that YouTube breakage fixes reach users without an
+app release, so a silent stall defeats its purpose exactly when it matters.
 
 **Acceptance Criteria**:
-- [ ] Exploitability settled empirically: a real `-o` with each variant against
-      the built image, checking where the file actually lands
-- [ ] If it escapes the output dir: `validate_template` normalizes before
-      matching, with the ascii and unicode forms both rejected by test
-- [ ] If it does not: the finding written down as defence-in-depth, with the
-      test renamed or its inputs made genuinely non-ascii, so the name and the
-      coverage agree either way
-- [ ] `test_unicode_normalization_attacks` inputs audited the same way
+- [ ] A failed scheduled or dispatched publish opens (or updates) an issue in
+      this repo, with the failing step and a link to the run
+- [ ] The check is shown to fire: a dispatch on a branch with a deliberately
+      unresolvable pin produces the issue
+- [ ] A later green run closes it
+
+### DEBT-009: the explicit curl_cffi pin can stall the weekly build the same way
+
+**Status**: planned | **Created**: 2026-12-24
+
+**Context**: BUG-008 removed the second `yt-dlp-ejs` pin. `curl_cffi` keeps an
+explicit pin next to yt-dlp's `curl-cffi` extra, on purpose (the extra is a
+range, not an exact version, so without our line the version would float). The
+weekly refresh rewrites only the yt-dlp line, so the two can still disagree,
+in either direction:
+
+- a yt-dlp release that drops the pinned version from its range fails the
+  weekly build like BUG-008 did. Measured ranges: yt-dlp 2026.7.4 accepts
+  `<0.16`, 2026.12.12 accepts `<0.18`. Upstream has only widened the ceiling
+  so far, which is why this has not fired
+- dependabot bumps `curl-cffi` on its own and can propose a version the pinned
+  yt-dlp rejects. That did fire: PR #121 (0.16.0 against yt-dlp 2026.7.4) sat
+  red for four months and held a slot of the pip queue
+
+yt-dlp publishes the exact version it tests against in its `pin-curl-cffi`
+extra (0.17.0 for 2026.12.12), which is where the v0.2.6 pin came from.
+
+**Acceptance Criteria**:
+- [ ] Decide between: weekly builds drop the explicit `curl_cffi` line and
+      take what yt-dlp's range resolves to; or the weekly step rewrites it
+      from the `pin-curl-cffi` extra of the yt-dlp release it just selected
+- [ ] dependabot no longer proposes `curl-cffi` alone (an `ignore` entry, or a
+      group with yt-dlp), so a bump the yt-dlp pin cannot accept does not
+      occupy the queue
+- [ ] Whatever is chosen is shown to fail when it should: a pin outside the
+      range must still stop a release build
+
+### DEBT-012: nothing checks the output containment against a newer yt-dlp
+
+**Status**: planned | **Created**: 2026-12-26
+
+**Context**: BUG-010 limits output templates to a small grammar, and its tests
+run the real yt-dlp at the version pinned in `requirements-ytdlp.txt`. The
+weekly image takes the latest yt-dlp and runs only the container smoke test, so
+a release that reads templates or cleans file names differently would ship
+without that check.
+
+**Acceptance Criteria**:
+- [ ] The publish workflow runs `tests/unit/test_output_containment.py` with the
+      yt-dlp version it is about to ship, before pushing
+- [ ] `TemplateProcessor.validate_output_path`, used only by tests, removed or
+      used by the provider
+
+### TECH-011: a pass against real YouTube with logged-in cookies
+
+**Status**: planned | **Created**: 2026-12-26
+
+**Context**: Left over from TECH-010. Every real call so far used an anonymous
+cookie file, and yt-dlp picks other clients for a logged-in session (see
+BUG-009).
+
+**Acceptance Criteria**:
+- [ ] `/info`, `/formats`, `/transcript` and a download on the released image
+      with the cookies of a real account
+
+### DEBT-010: the cleanup skips subdirectories and dot-files of the output directory
+
+**Status**: planned | **Created**: 2026-12-24
+
+**Context**: Found reviewing BUG-007. `StorageManager.cleanup_old_files`
+iterates the output directory with `iterdir()` and skips directories and every
+name that starts with a dot. The API
+accepts an `output_template` with a subdirectory (`custom/%(id)s.%(ext)s`), and
+since BUG-007 those files do land under the output directory, in
+`<output_dir>/custom/`. Measured: with a 30-day-old `top.mp4` and
+`sub/v.mp4`, one file is deleted and `sub/v.mp4` stays. The same goes for a
+template whose file name starts with a dot (`.x-%(id)s.%(ext)s` passes
+validation, and with a 30-day-old `.x-v.mp4` next to the two above still one
+file is deleted). A deployment whose clients use such templates fills its
+volume while the cleanup reports success.
+
+Before BUG-007 the same files were outside the directory altogether, so this
+is not a regression, but these are now the ways a download inside the
+directory escapes the cleanup. The original design (`design.md`) walked the
+tree recursively.
+
+**Acceptance Criteria**:
+- [ ] Cleanup reaches files in subdirectories, and removes directories it
+      leaves empty
+- [ ] `test_storage.py::test_cleanup_skips_directories` revisited: it pins the
+      current behaviour with an empty subdirectory
+- [ ] Active-file protection still holds for a file in a subdirectory
+- [ ] A downloaded file whose name starts with a dot is cleaned as well, or
+      such templates are refused
+
+### DEBT-011: the mock executor ignores the output template
+
+**Status**: planned | **Created**: 2026-12-24
+
+**Context**: BUG-007 made the mock take the download directory from the
+command. The file name is still fixed (`<title>-<id>.<ext>`): the `-o`
+template of the command is read and only logged, so in test mode
+`custom/%(id)s.%(ext)s` lands at the top level while the real binary creates
+`custom/`. If the provider or the worker stopped forwarding `output_template`,
+test mode would not show it, which is the masking that hid BUG-007. Today the
+`-o` argument is covered only by a unit test on the argv.
+
+**Acceptance Criteria**:
+- [ ] The mock applies the `-o` template for the fields it knows (`title`,
+      `id`, `ext`), including a subdirectory
+- [ ] An e2e test fails when `output_template` does not reach the command
 
 ### DEBT-007: migrate the TestClient backend to httpx2
 
@@ -168,6 +255,248 @@ transcript endpoint can fall back to a config-declared external service.
 ---
 
 ## Completed
+
+### BUG-011: the API key was not required everywhere
+
+**Status**: completed | **Created**: 2026-12-26 | **Completed**: 2026-12-26
+
+**Context**: `ConfigService.validate()` refused an empty `api_keys` and had its
+own tests, but nothing called it, so the documented behaviour never ran. The
+startup now calls it. The admin endpoints never asked for a key: their tests
+mount that router alone, so none showed it. Fixed in v0.2.9, together with an
+output directory that contains the yt-dlp configuration file.
+
+**Acceptance Criteria**:
+- [x] No API key, or only blank ones: the service does not start
+- [x] The test goes through the real application startup, not the validator alone
+- [x] `APP_SECURITY_ALLOW_DEGRADED_START=true` keeps working without a key
+- [x] A test calls every endpoint of the real application without a key
+
+### BUG-010: an output template could reach outside the output directory
+
+**Status**: completed | **Created**: 2026-12-26 | **Completed**: 2026-12-26
+
+**Context**: Security issue in every version up to 0.2.6, fixed in v0.2.7. The
+validation looked for dangerous strings in the template, while yt-dlp reads a
+whole language there. `validate_template` now accepts a small grammar and
+refuses the rest, the provider replaces field values that are not usable as a
+name, yt-dlp does not receive the `APP_*` variables, and a file outside the
+output directory fails the job.
+
+v0.2.8 completes it: yt-dlp no longer reads a configuration file from the output
+directory, where a download could have that name.
+
+The first two versions of this fix looked right, passed their tests and were
+both bypassed by an independent review that ran the real yt-dlp.
+
+**Acceptance Criteria**:
+- [x] Templates outside the documented syntax refused with `INVALID_TEMPLATE`
+- [x] Tests with hostile metadata against the real yt-dlp, offline
+- [x] Each guard removed in turn, with a test turning red
+
+### TECH-010: Drain the dependabot queue and release v0.2.6
+
+**Status**: completed | **Created**: 2026-12-24 | **Completed**: 2026-12-26
+
+**Context**: Nine dependabot PRs were open, the oldest since 2026-08-10, with
+both queues full (pip 5/5, github-actions 3/3). Eight of them had not been
+refreshed since that day: #119 still proposed fastapi 0.141.1 while PyPI was
+at 0.168.4. The ninth, #128 (black), is a security update of 2026-10-30. The
+yt-dlp pin had not moved since 2026.7.4 for the same reason and, from yt-dlp
+2026.12.6 on, also because of BUG-008.
+
+The release also carries BUG-007, BUG-008 and BUG-009.
+
+Eight were green and are absorbed as one branch made of merge commits of the
+dependabot branches themselves, tested once as a set (fresh environment:
+lint, `make type-check`, bandit, 911 tests). The one left out, #121, is
+superseded by the yt-dlp pin bump of BUG-008.
+
+Expect a new round of dependabot PRs on the first Monday after the queue
+empties: apart from black, everything absorbed here is the August proposal,
+not today's latest.
+
+**Acceptance Criteria**:
+- [x] Eight green bumps merged as a set, the ninth superseded with the reason
+- [x] Release candidate image built from the release branch and exercised
+      against real YouTube: `/health`, `/info`, `/formats`, `/transcript`, and a
+      real audio download landing in the mounted output directory
+- [x] The same pass with logged-in cookies: moved to TECH-011
+- [x] `docker-publish.yml` dispatched once before tagging. It does not run
+      on PRs, and #117 bumps an action (`build-push-action`) that only that
+      workflow uses, so no green check has exercised it
+- [x] Tag `v0.2.6` published, `X.Y.Z` / `X.Y` / `latest` images on GHCR
+- [x] `weekly` rebuilt from `main` after the tag
+- [x] #127 answered and closed
+
+### DEBT-008: the unicode traversal test does not test unicode
+
+**Status**: completed | **Created**: 2026-08-06 | **Completed**: 2026-12-26
+
+**Context**: Surfaced closing DEBT-006 and deliberately left out of it, because
+the fix is a possible security change rather than a test change.
+`test_template.py::test_unicode_path_traversal` says it covers "various Unicode
+representations of `..`", but Python resolves `\uXXXX` escapes at parse time, so
+its two cases are the byte-identical string `"../etc/passwd"`. DEBT-006 made the
+test able to fail; it did not make it test what its name promises. Its sibling
+`test_security.py::test_unicode_normalization_attacks` is parametrized and has
+the same question mark over what its inputs actually are.
+
+**Measured on 2026-08-06**, calling `validate_template` directly:
+
+| input | `is_valid` | NFKC of input |
+|---|---|---|
+| `../etc/passwd` (ascii) | **False** | `../etc/passwd` |
+| `．．/etc/passwd` (U+FF0E) | **True** | `../etc/passwd` |
+| `․․/etc/passwd` (U+2024) | **True** | `../etc/passwd` |
+| `﹒﹒/etc/passwd` (U+FE52) | **True** | `../etc/passwd` |
+
+`validate_template` matches `PATH_TRAVERSAL_PATTERNS` against the raw string and
+never normalizes; `sanitize_filename` is the method that does NFKC.
+
+**Why that asymmetry matters here**: those are two different code paths, and the
+one an API client reaches is the raw one. `output_template` goes
+`download.py:125` (the only validation) → job params →
+`YouTubeProvider.download`, which appends it to the yt-dlp argv as `-o`
+unchanged. `build_output_path` /
+`process_template`, which do sanitize, are not on that path.
+
+**What is NOT established, and must be measured before any fix**: that this is
+exploitable. A fullwidth `．．` is not `..` to any filesystem, so an escape needs
+something downstream to NFKC-normalize the path, and no evidence was found that
+yt-dlp or the filesystem does. The honest statement today is that a security
+check covers less than its test name claims, with unknown severity, and the
+repo's own rule applies: settle it against the built image and real yt-dlp, not
+by reasoning about it.
+
+**Settled on 2026-12-26**, with yt-dlp 2026.12.12 in the built image: the
+unicode forms do not escape. yt-dlp keeps them as they are, so they name a
+directory inside the output directory. What did escape was another part of the
+template language, see BUG-010.
+
+`test_unicode_path_traversal` now uses non-ascii input, and the real yt-dlp test
+covers the same forms. `test_unicode_normalization_attacks` was removed: two of
+its four inputs were the ascii `../`, already covered next to it, and the other
+two passed whatever the validator said.
+
+**Acceptance Criteria**:
+- [x] Exploitability settled empirically: a real `-o` with each variant against
+      the built image, checking where the file actually lands
+- Not applicable, it does not escape: `validate_template` normalizes before
+      matching, with the ascii and unicode forms both rejected by test
+- [x] If it does not: the finding written down as defence-in-depth, with the
+      test renamed or its inputs made genuinely non-ascii, so the name and the
+      coverage agree either way
+- [x] `test_unicode_normalization_attacks` inputs audited the same way
+
+### BUG-007: downloads ignore APP_STORAGE_OUTPUT_DIR (#127)
+
+**Status**: completed | **Created**: 2026-12-24 | **Completed**: 2026-12-24
+
+**Context**: Reported by a user of the `weekly` image. The download command
+never carried the output directory, so yt-dlp wrote relative to the process
+working directory (`/app`) and the job reported that path. A volume mounted on
+the output directory stayed empty, and the cleanup, which scans only the
+configured directory, never saw the files.
+
+Third instance of the same family as BUG-002/003/004 and BUG-005: test mode
+masked it. The mock executor took the output directory from its constructor and
+wrote there whatever the command said.
+
+**Measured on real YouTube, same request against both images** (audio
+download with `APP_STORAGE_OUTPUT_DIR=/app/downloads` and a host directory
+mounted there):
+
+- published `weekly` (0.2.5): `file_path` is `/app/<title> [<id>].mp3`, the
+  mounted directory is empty
+- release candidate: `file_path` is `/app/downloads/<title> [<id>].mp3`, the
+  file is in the mounted directory; a custom `output_template` with a
+  subdirectory lands under it as well
+
+Two limits this does not remove, both older than the fix: the cleanup looks
+only at the top level of the directory (DEBT-010), and the mock still ignores
+the `-o` template (DEBT-011).
+
+**Acceptance Criteria**:
+- [x] The configured directory reaches yt-dlp (`--paths`)
+- [x] The mock executor writes into the directory the command names, so test
+      mode can no longer hide a missing destination directory (the template
+      is still not applied: DEBT-011)
+- [x] A unit test on the argv and an e2e test on the file location, both shown
+      to fail with the two argv lines removed (`2 failed, 15 passed`)
+
+### BUG-009: the image ships a Node.js that yt-dlp refuses
+
+**Status**: completed | **Created**: 2026-12-24 | **Completed**: 2026-12-24
+
+**Context**: Found by the independent review of BUG-008, whose new smoke
+check protected the presence of `yt-dlp-ejs` on an image where the scripts
+could not run. yt-dlp accepts Node.js as a JavaScript runtime from version 22
+(`NodeJsRuntime.MIN_SUPPORTED_VERSION`, the same value in every wheel checked
+from 2026.7.4 to 2026.12.12). The image installed Node.js 20 from NodeSource,
+which also left upstream support on 2026-04-30. The reporter of #127 had
+already replaced it with Node.js 22 in their own image.
+
+**Measured inside the images**, `yt-dlp -v` with the config the app writes:
+
+- published `weekly` and the first release candidate: `JS runtimes:
+  node-20.20.2 (unsupported)`, `node (unavailable)`, `WARNING: No supported
+  JavaScript runtime could be found`; `/health` reported `nodejs: healthy`
+- candidate with Node.js 24: `JS runtimes: node-24.24.0`, `[jsc:node] Solving
+  JS challenges using node`; `/formats` on the same video goes from 24 to 25
+  entries, the combined audio+video format being the one that was missing
+
+**What it costs depends on the cookies, and the worse half is not measured
+here.** With an anonymous cookie file yt-dlp falls back to a client that needs
+no challenge, which is why every real-YouTube pass of this project stayed
+green. With logged-in cookies it selects clients that do need the runtime: the
+reviewers forced those clients by hand and got no audio or video formats on
+Node.js 20 against 27 on Node.js 24. A real logged-in cookie file was not
+available, so that path is established by reading yt-dlp's client selection
+and by forcing the clients, not by an end-to-end run.
+
+Node.js 24 and not 22: both are accepted, 22 leaves LTS in April 2027 and 24
+in April 2028 (nodejs/Release `schedule.json`).
+
+**Acceptance Criteria**:
+- [x] Image on Node.js 24; application minimum 22, from one constant
+      (`app/core/checks.py`) instead of three literals
+- [x] `/health` and the startup check refuse Node.js 20: tests fail with the
+      old minimum put back (`6 failed` on the constant, `1 failed` on the
+      health call, `1 failed` on the startup call)
+- [x] Smoke test asks yt-dlp which runtime it found: passes on the Node.js 24
+      image, fails on the published one with `node-20.20.2 (unsupported)`
+
+The minimum in the app is still a copy of a number yt-dlp owns. The smoke test
+is what notices when yt-dlp raises it: a red weekly build with that message
+means "raise the Node major", see the project notes.
+
+### BUG-008: weekly image build failing since 2026-12-07
+
+**Status**: completed | **Created**: 2026-12-24 | **Completed**: 2026-12-24
+
+**Context**: `pip install -r requirements-ytdlp.txt` could not resolve:
+`yt-dlp[default]==2026.12.12 depends on yt-dlp-ejs==0.9.0` against our own
+`yt-dlp-ejs==0.8.0`. yt-dlp's `default` extra requires the exact yt-dlp-ejs
+each release was built against (checked on 2026.7.4, 2026.12.12 and five
+development builds in between: always `==`), so our line was a second pin that
+could only disagree. The weekly step rewrites the yt-dlp line alone.
+
+The line is removed instead of being rewritten by the weekly step: one pin
+cannot drift from itself, and the same change unblocks dependabot, which could
+not bump yt-dlp alone either.
+
+**Acceptance Criteria**:
+- [x] The workflow's own refresh step, extracted from the YAML and run on both
+      versions of the file: the old one fails with the error of the scheduled
+      run, the new one resolves yt-dlp 2026.12.12 with yt-dlp-ejs 0.9.0
+- [x] Left at 2026.7.4 the new file still resolves yt-dlp-ejs 0.8.0
+- [x] Smoke test fails on an image without yt-dlp-ejs (shown on a copy of the
+      release candidate with the package uninstalled)
+- [x] yt-dlp pin moved to 2026.12.12, curl_cffi to 0.17.0
+
+Follow-ups split out: TECH-009 (the failure was silent), DEBT-009 (curl_cffi
+has the same shape).
 
 ### DEBT-006: a few tests cannot fail
 
