@@ -1997,3 +1997,108 @@ class TestCookiesOnDemandAndFallback:
             json={"force": True},
         )
         mock_cookie_service._invalidate_cache.assert_called_once_with("youtube")
+
+    @pytest.mark.asyncio
+    async def test_on_demand_retries_with_cookies_for_protect_community_sign_in_gate(
+        self, tmp_path, mock_cookie_service
+    ):
+        """cookies_on_demand=True retries with --cookies on 'Please sign in. This helps protect our community.'."""
+        cookie_file = tmp_path / "youtube.txt"
+        cookie_file.write_text(
+            "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tx\n"
+        )
+        provider = YouTubeProvider(
+            {"cookie_path": str(cookie_file), "cookies_on_demand": True},
+            mock_cookie_service,
+        )
+
+        community_gate_err = (
+            b"WARNING: [youtube] 2fjN-f9IHco: One or more player clients are being asked "
+            b"to sign in; some (or all) formats may be missing without authentication.\n"
+            b"ERROR: [youtube] 2fjN-f9IHco: Please sign in. This helps protect our community."
+        )
+        first_proc = AsyncMock(
+            returncode=1,
+            communicate=AsyncMock(return_value=(b"", community_gate_err)),
+        )
+        second_proc = AsyncMock(
+            returncode=0,
+            communicate=AsyncMock(
+                return_value=(
+                    json.dumps({"id": "2fjN-f9IHco", "title": "Community Gate Video"}).encode(),
+                    b"",
+                )
+            ),
+        )
+
+        with patch(
+            "asyncio.create_subprocess_exec", side_effect=[first_proc, second_proc]
+        ) as mock_subprocess:
+            info = await provider.get_info("https://youtu.be/2fjN-f9IHco")
+
+        assert info["title"] == "Community Gate Video"
+        assert mock_subprocess.call_count == 2
+        assert "--cookies" not in mock_subprocess.call_args_list[0][0]
+        assert "--cookies" in mock_subprocess.call_args_list[1][0]
+
+    @pytest.mark.asyncio
+    async def test_protect_community_gate_with_cookies_triggers_sidecar_refresh(
+        self, tmp_path, mock_cookie_service
+    ):
+        """Authed yt-dlp hitting 'Please sign in. This helps protect our community.' refreshes cookies."""
+        cookie_file = tmp_path / "youtube.txt"
+        cookie_file.write_text(
+            "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t1999999999\tSID\told\n"
+        )
+        mock_cookie_service._invalidate_cache = MagicMock()
+        provider = YouTubeProvider(
+            {
+                "cookie_path": str(cookie_file),
+                "cookies_on_demand": False,
+                "cookie_refresher_url": "http://cookie-refresher:8085",
+            },
+            mock_cookie_service,
+        )
+
+        community_gate_err = (
+            b"ERROR: [youtube] 2fjN-f9IHco: Please sign in. This helps protect our community."
+        )
+        gated_proc = AsyncMock(
+            returncode=1,
+            communicate=AsyncMock(return_value=(b"", community_gate_err)),
+        )
+        ok_proc = AsyncMock(
+            returncode=0,
+            communicate=AsyncMock(
+                return_value=(
+                    json.dumps({"id": "2fjN-f9IHco", "title": "Refreshed Community"}).encode(),
+                    b"",
+                )
+            ),
+        )
+
+        refresh_resp = MagicMock(status_code=200)
+        refresh_resp.json.return_value = {"refreshed": True}
+        mock_http = MagicMock()
+        mock_http.__aenter__ = AsyncMock(return_value=mock_http)
+        mock_http.__aexit__ = AsyncMock(return_value=False)
+        mock_http.post = AsyncMock(return_value=refresh_resp)
+
+        with (
+            patch(
+                "asyncio.create_subprocess_exec",
+                side_effect=[gated_proc, ok_proc],
+            ) as mock_subprocess,
+            patch("app.providers.youtube.httpx.AsyncClient", return_value=mock_http),
+        ):
+            info = await provider.get_info("https://youtu.be/2fjN-f9IHco")
+
+        assert info["title"] == "Refreshed Community"
+        assert mock_subprocess.call_count == 2
+        assert "--cookies" in mock_subprocess.call_args_list[0][0]
+        assert "--cookies" in mock_subprocess.call_args_list[1][0]
+        mock_http.post.assert_awaited_once_with(
+            "http://cookie-refresher:8085/refresh",
+            json={"force": True},
+        )
+        mock_cookie_service._invalidate_cache.assert_called_once_with("youtube")

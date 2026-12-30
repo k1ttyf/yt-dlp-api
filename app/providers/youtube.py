@@ -148,6 +148,9 @@ class YouTubeProvider(VideoProvider):
             "inappropriate for some users",
             "confirm your age",
             "sign in to confirm you",
+            "please sign in",
+            "asked to sign in",
+            "this helps protect our community",
             "login_required",
             "members-only",
             "this video is private",
@@ -159,10 +162,16 @@ class YouTubeProvider(VideoProvider):
     def _is_stale_cookie_error(error_msg: str) -> bool:
         """Return True if yt-dlp warns that the supplied cookies were rotated/expired or rejected."""
         lowered = error_msg.lower()
+        stale_markers = (
+            "cookies are no longer valid",
+            "rotated in the browser",
+            "this helps protect our community",
+            "asked to sign in",
+        )
         return (
-            "cookies are no longer valid" in lowered
-            or "rotated in the browser" in lowered
+            any(marker in lowered for marker in stale_markers)
             or ("sign in to confirm you" in lowered and "not a bot" in lowered)
+            or ("please sign in" in lowered and "private" not in lowered)
         )
 
     @staticmethod

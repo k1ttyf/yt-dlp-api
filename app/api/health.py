@@ -231,12 +231,16 @@ def _get_cookie_refresher_url() -> str | None:
 def _is_cookie_auth_error(stderr: bytes) -> bool:
     """Return True if yt-dlp stderr indicates stale cookies or a YouTube bot/login gate."""
     lowered = stderr.decode(errors="replace").lower()
-    return (
-        "cookies are no longer valid" in lowered
-        or "rotated in the browser" in lowered
-        or "login_required" in lowered
-        or "sign in to confirm you" in lowered
+    auth_markers = (
+        "cookies are no longer valid",
+        "rotated in the browser",
+        "login_required",
+        "sign in to confirm you",
+        "please sign in",
+        "asked to sign in",
+        "this helps protect our community",
     )
+    return any(marker in lowered for marker in auth_markers)
 
 
 async def _refresh_youtube_cookies_via_sidecar() -> bool:

@@ -763,3 +763,14 @@ class TestHealthCheckWithYouTube:
         assert result.status == "unhealthy"
         assert mock_probe.await_count == 1
         mock_http.post.assert_awaited_once()
+
+    def test_is_cookie_auth_error_recognizes_protect_community_sign_in_gate(self) -> None:
+        """_is_cookie_auth_error matches YouTube's 'Please sign in. This helps protect our community.'."""
+        from app.api.health import _is_cookie_auth_error
+
+        stderr = (
+            b"WARNING: [youtube] 2fjN-f9IHco: One or more player clients are being asked "
+            b"to sign in; some (or all) formats may be missing without authentication.\n"
+            b"ERROR: [youtube] 2fjN-f9IHco: Please sign in. This helps protect our community."
+        )
+        assert _is_cookie_auth_error(stderr) is True
