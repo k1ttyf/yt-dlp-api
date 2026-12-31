@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from app.services.cookie_service import CookieService
-from cookie_refresher.cdp import build_chromium_args, cleanup_profile_locks
+from cookie_refresher.cdp import CDPSession, build_chromium_args, cleanup_profile_locks
 from cookie_refresher.netscape import (
     atomic_write_netscape_file,
     format_netscape_cookies,
@@ -124,6 +124,25 @@ class TestChromiumArgsAndLocks:
         lock_file.write_text("stale")
         cleanup_profile_locks(str(tmp_path))
         assert not lock_file.exists()
+
+    @pytest.mark.asyncio
+    async def test_delete_cookies_for_domains_preserves_google_device_cookies(self) -> None:
+        """Only youtube.com cookies are deleted; .google.com device-trust cookies remain untouched."""
+        cdp = CDPSession(process=MagicMock(), ws=MagicMock())
+        cdp.get_all_cookies = AsyncMock(  # type: ignore[method-assign]
+            return_value=[
+                {"domain": ".youtube.com", "path": "/", "name": "__Secure-1PSID", "value": "old"},
+                {"domain": "youtube.com", "path": "/", "name": "PREF", "value": "hl=en"},
+                {"domain": ".google.com", "path": "/", "name": "__Host-GAPS", "value": "keep"},
+            ]
+        )
+        cdp.call = AsyncMock(return_value={})  # type: ignore[method-assign]
+
+        removed = await cdp.delete_cookies_for_domains(("youtube.com",))
+
+        assert removed == 2
+        deleted_domains = [c.args[1]["domain"] for c in cdp.call.await_args_list]
+        assert deleted_domains == [".youtube.com", "youtube.com"]
 
 
 class TestBrowserCookieRefresherFlow:
@@ -424,3 +443,165 @@ class TestBrowserCookieRefresherFlow:
         written = cookie_out.read_text()
         assert "psid-ok" in written
         assert "stale-psid-ok" not in written
+
+    @pytest.mark.asyncio
+    async def test_reload_400_forces_immediate_relogin_after_clearing_youtube_cookies(
+        self, tmp_path: Path
+    ) -> None:
+        """When API reload rejects a seemingly logged-in session with 400, sidecar forces relogin."""
+        cookie_out = tmp_path / "youtube.txt"
+        stale_cookies = [
+            {**c, "value": f"stale-{c['value']}"} for c in self._authenticated_cookies()
+        ]
+        fresh_cookies = self._authenticated_cookies()
+
+        pass1_session = MagicMock()
+        pass1_session.navigate = AsyncMock()
+        pass1_session.get_all_cookies = AsyncMock(return_value=stale_cookies)
+        pass1_session.evaluate = AsyncMock(return_value=True)
+        pass1_session.close = AsyncMock()
+
+        typed_inputs: list[tuple[str, str]] = []
+        pass2_session = self._build_setsid_login_session(stale_cookies, fresh_cookies, typed_inputs)
+        pass2_session.delete_cookies_for_domains = AsyncMock(return_value=3)
+
+        sessions = [pass1_session, pass2_session]
+
+        async def factory():
+            return sessions.pop(0)
+
+        mock_http = MagicMock()
+        mock_http.__aenter__ = AsyncMock(return_value=mock_http)
+        mock_http.__aexit__ = AsyncMock(return_value=False)
+        mock_http.post = AsyncMock(
+            side_effect=[MagicMock(status_code=400), MagicMock(status_code=200)]
+        )
+
+        cfg = RefresherConfig(
+            cookie_path=str(cookie_out),
+            google_email="bot@example.com",
+            google_password="test-password",
+            google_totp_secret="JBSWY3DPEHPK3PXP",
+            api_reload_url="http://ytdlp-api:8000/api/v1/admin/reload-cookie",
+            api_key="k1",
+            min_force_interval_seconds=30,
+        )
+        refresher = BrowserCookieRefresher(cfg, session_factory=factory)
+
+        with (
+            patch("cookie_refresher.refresher.httpx.AsyncClient", return_value=mock_http),
+            patch("cookie_refresher.refresher.asyncio.sleep", new=AsyncMock()),
+        ):
+            result = await refresher.refresh_once(force=True)
+
+        assert result["refreshed"] is True
+        pass2_session.delete_cookies_for_domains.assert_awaited_once_with(("youtube.com",))
+        assert mock_http.post.await_count == 2
+        written = cookie_out.read_text()
+        assert "psid-ok" in written
+        assert "stale-psid-ok" not in written
+
+    @pytest.mark.asyncio
+    async def test_reload_400_does_not_cache_cooldown_and_rolls_back_cookie_file(
+        self, tmp_path: Path
+    ) -> None:
+        """Rejected cookie export rolls back file and never serves cached=True within cooldown."""
+        cookie_out = tmp_path / "youtube.txt"
+        cookie_out.write_text("# Netscape HTTP Cookie File\n# previous\n")
+
+        def make_stale_session() -> MagicMock:
+            sess = MagicMock()
+            sess.navigate = AsyncMock()
+            sess.get_all_cookies = AsyncMock(return_value=self._authenticated_cookies())
+            sess.evaluate = AsyncMock(return_value=True)
+            sess.close = AsyncMock()
+            sess.delete_cookies_for_domains = AsyncMock(return_value=3)
+            return sess
+
+        launch_count = {"n": 0}
+
+        async def factory():
+            launch_count["n"] += 1
+            if launch_count["n"] == 2:
+                # Forced relogin pass with no credentials and no passive SSO -> fails cleanly
+                sess = MagicMock()
+                sess.navigate = AsyncMock()
+                sess.get_all_cookies = AsyncMock(return_value=[])
+                sess.evaluate = AsyncMock(return_value="https://accounts.google.com/ServiceLogin")
+                sess.close = AsyncMock()
+                sess.delete_cookies_for_domains = AsyncMock(return_value=3)
+                return sess
+            return make_stale_session()
+
+        mock_http = MagicMock()
+        mock_http.__aenter__ = AsyncMock(return_value=mock_http)
+        mock_http.__aexit__ = AsyncMock(return_value=False)
+        mock_http.post = AsyncMock(
+            side_effect=[MagicMock(status_code=400), MagicMock(status_code=200)]
+        )
+
+        cfg = RefresherConfig(
+            cookie_path=str(cookie_out),
+            google_email=None,
+            google_password=None,
+            api_reload_url="http://ytdlp-api:8000/api/v1/admin/reload-cookie",
+            min_force_interval_seconds=30,
+        )
+        refresher = BrowserCookieRefresher(cfg, session_factory=factory)
+
+        with (
+            patch("cookie_refresher.refresher.httpx.AsyncClient", return_value=mock_http),
+            patch("cookie_refresher.refresher.asyncio.sleep", new=AsyncMock()),
+        ):
+            first = await refresher.refresh_once(force=True)
+            assert first["refreshed"] is False
+            assert "# previous" in cookie_out.read_text()
+
+            # Immediate second call within 30s must NOT return cached=True; it runs Chromium again
+            second = await refresher.refresh_once(force=True)
+            assert second["refreshed"] is True
+            assert second.get("cached") is not True
+            assert launch_count["n"] == 3
+
+    @pytest.mark.asyncio
+    async def test_passive_google_sso_recovers_youtube_cookies_without_credentials(
+        self, tmp_path: Path
+    ) -> None:
+        """If .google.com SSO redirects ServiceLogin straight back to YouTube, no password needed."""
+        cookie_out = tmp_path / "youtube.txt"
+        sso_completed = {"ok": False}
+
+        async def fake_nav(url: str, **_: object) -> None:
+            if "accounts.google.com/ServiceLogin" in url:
+                sso_completed["ok"] = True
+
+        session = MagicMock()
+        session.navigate = AsyncMock(side_effect=fake_nav)
+        session.close = AsyncMock()
+        session.get_all_cookies = AsyncMock(
+            side_effect=lambda: self._authenticated_cookies() if sso_completed["ok"] else []
+        )
+        session.evaluate = AsyncMock(
+            side_effect=lambda expr: (
+                "https://www.youtube.com/?hl=en"
+                if "location.href" in expr
+                else (sso_completed["ok"] if "LOGGED_IN" in expr else None)
+            )
+        )
+
+        cfg = RefresherConfig(
+            cookie_path=str(cookie_out),
+            google_email=None,
+            google_password=None,
+            api_reload_url=None,
+        )
+
+        async def factory():
+            return session
+
+        refresher = BrowserCookieRefresher(cfg, session_factory=factory)
+        with patch("cookie_refresher.refresher.asyncio.sleep", new=AsyncMock()):
+            result = await refresher.refresh_once(force=True)
+
+        assert result["refreshed"] is True
+        assert cookie_out.is_file()

@@ -271,6 +271,35 @@ class CDPSession:
         cookies = res.get("cookies")
         return [c for c in cookies if isinstance(c, dict)] if isinstance(cookies, list) else []
 
+    async def delete_cookies_for_domains(self, domain_suffixes: Tuple[str, ...]) -> int:
+        """Delete browser cookies matching any given domain suffix via Network.deleteCookies."""
+        cookies = await self.get_all_cookies()
+        removed = 0
+        for cookie in cookies:
+            if await self._delete_cookie_if_matching(cookie, domain_suffixes):
+                removed += 1
+        return removed
+
+    async def _delete_cookie_if_matching(
+        self,
+        cookie: Dict[str, Any],
+        domain_suffixes: Tuple[str, ...],
+    ) -> bool:
+        """Delete a single CDP cookie entry if its domain matches domain_suffixes."""
+        raw_domain = str(cookie.get("domain", ""))
+        name = str(cookie.get("name", ""))
+        if not name or not raw_domain:
+            return False
+        norm = raw_domain.lstrip(".").lower()
+        if not any(norm == s or norm.endswith(f".{s}") for s in domain_suffixes):
+            return False
+        params: Dict[str, Any] = {"name": name, "domain": raw_domain}
+        path = cookie.get("path")
+        if isinstance(path, str) and path:
+            params["path"] = path
+        await self.call("Network.deleteCookies", params)
+        return True
+
     async def close(self) -> None:
         """Gracefully close Chromium so SQLite cookie storage flushes cleanly to disk."""
         if self._closed:

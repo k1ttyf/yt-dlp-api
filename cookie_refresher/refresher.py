@@ -2,11 +2,12 @@
 
 import asyncio
 import contextlib
+import inspect
 import json
 import os
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Coroutine, Dict, Optional
+from typing import Any, Callable, Coroutine, Dict, Optional, Tuple
 from urllib.parse import urlparse
 
 import httpx
@@ -430,14 +431,79 @@ class BrowserCookieRefresher:
 
         return "post_login_verification_timeout"
 
+    async def _clear_youtube_cookies(self, session: CDPSession) -> None:
+        """Remove stale YouTube cookies from Chromium while keeping Google device-trust cookies."""
+        delete_fn = getattr(session, "delete_cookies_for_domains", None)
+        if not callable(delete_fn):
+            return
+        maybe_coro = delete_fn(("youtube.com",))
+        if inspect.isawaitable(maybe_coro):
+            removed = await maybe_coro
+            logger.info("cleared_stale_youtube_cookies", removed=removed)
+
+    async def _check_passive_sso_completed(
+        self,
+        session: CDPSession,
+        initial_yt_fingerprint: frozenset[tuple[str, str]],
+    ) -> bool:
+        """Return True if Google passive=true SSO already redirected back to YouTube logged in."""
+        for _ in range(4):
+            current_url = str(await session.evaluate("location.href") or "")
+            if "accounts.youtube.com" in current_url:
+                await asyncio.sleep(1.5)
+                continue
+            if not self._is_youtube_host(current_url):
+                return False
+            await self._handle_youtube_consent_if_needed(session)
+            if await self._has_fresh_youtube_cookies(
+                session, initial_yt_fingerprint
+            ) and await self._is_youtube_logged_in(session):
+                logger.info("chromium_google_passive_sso_succeeded")
+                return True
+            return False
+        return False
+
+    async def _ensure_on_youtube_home(self, session: CDPSession) -> None:
+        """Settle on YouTube home page and dismiss any consent interstitial."""
+        current_url = str(await session.evaluate("location.href") or "")
+        if self._is_youtube_host(current_url):
+            await asyncio.sleep(2.5)
+        else:
+            await session.navigate(YOUTUBE_HOME_URL, settle_seconds=4.0)
+        await self._handle_youtube_consent_if_needed(session)
+
+    async def _execute_credential_login(
+        self,
+        session: CDPSession,
+        initial_yt_fingerprint: frozenset[tuple[str, str]],
+    ) -> Optional[str]:
+        """Submit configured Google credentials and verify authenticated YouTube session."""
+        gate = await self._detect_manual_gate(session)
+        if gate:
+            return gate
+
+        if not await self._submit_email_step(session, self.config.google_email or ""):
+            return await self._detect_manual_gate(session) or "email_step_failed"
+
+        if not await self._submit_password_step(session, self.config.google_password or ""):
+            return await self._detect_manual_gate(session) or "password_step_failed"
+
+        post_err = await self._complete_post_password_step(session, initial_yt_fingerprint)
+        if post_err:
+            return post_err
+
+        await self._ensure_on_youtube_home(session)
+        if await self._is_youtube_logged_in(session):
+            logger.info("chromium_google_login_succeeded")
+            return None
+        return "youtube_session_not_authenticated_after_login"
+
     async def _perform_google_login(self, session: CDPSession) -> Optional[str]:
-        """Run email -> password -> optional TOTP login on accounts.google.com.
+        """Run Google passive SSO or email -> password -> TOTP login on accounts.google.com.
 
         Returns:
             None if login succeeded, otherwise a reason string.
         """
-        if not self.config.google_email or not self.config.google_password:
-            return "credentials_not_configured"
         if self._is_login_on_cooldown():
             return "login_cooldown_active_manual_login_recommended"
 
@@ -446,49 +512,70 @@ class BrowserCookieRefresher:
         logger.info("chromium_google_login_starting")
         await session.navigate(GOOGLE_YOUTUBE_LOGIN_URL, settle_seconds=2.5)
 
-        gate = await self._detect_manual_gate(session)
-        if gate:
-            return gate
-
-        if not await self._submit_email_step(session, self.config.google_email):
-            return await self._detect_manual_gate(session) or "email_step_failed"
-
-        if not await self._submit_password_step(session, self.config.google_password):
-            return await self._detect_manual_gate(session) or "password_step_failed"
-
-        post_err = await self._complete_post_password_step(session, initial_yt_fingerprint)
-        if post_err:
-            return post_err
-
-        current_url = str(await session.evaluate("location.href") or "")
-        if self._is_youtube_host(current_url):
-            await asyncio.sleep(2.5)
-        else:
-            await session.navigate(YOUTUBE_HOME_URL, settle_seconds=4.0)
-
-        await self._handle_youtube_consent_if_needed(session)
-        if await self._is_youtube_logged_in(session):
-            logger.info("chromium_google_login_succeeded")
+        if await self._check_passive_sso_completed(session, initial_yt_fingerprint):
             return None
-        return "youtube_session_not_authenticated_after_login"
 
-    async def _notify_api_reload(self) -> None:
-        """Notify ytdlp-api to hot-reload the newly written youtube.txt file."""
+        if not self.config.google_email or not self.config.google_password:
+            return "credentials_not_configured"
+
+        return await self._execute_credential_login(session, initial_yt_fingerprint)
+
+    async def _notify_api_reload(self) -> str:
+        """Notify ytdlp-api to hot-reload and validate the newly written youtube.txt file.
+
+        Returns:
+            'ok' when validated (or unconfigured/mocked), 'rejected' when ytdlp-api
+            rejects the cookie file with HTTP 400, or 'unreachable'/'error' on
+            transient transport or server errors.
+        """
         if not self.config.api_reload_url:
-            return
+            return "skipped"
         headers: Dict[str, str] = {"Content-Type": "application/json"}
         if self.config.api_key:
             headers["X-API-Key"] = self.config.api_key
-        with contextlib.suppress(Exception):
-            async with httpx.AsyncClient(timeout=10.0, trust_env=False) as client:
-                await client.post(
+        try:
+            async with httpx.AsyncClient(timeout=20.0, trust_env=False) as client:
+                resp = await client.post(
                     self.config.api_reload_url,
                     json={"provider": "youtube"},
                     headers=headers,
                 )
+        except Exception as e:
+            logger.warning("api_cookie_reload_unreachable", error=str(e))
+            return "unreachable"
+
+        status_code = getattr(resp, "status_code", None)
+        if isinstance(status_code, int):
+            if status_code == 400:
+                logger.warning("api_cookie_reload_rejected", status_code=status_code)
+                return "rejected"
+            if status_code >= 400:
+                logger.warning("api_cookie_reload_http_error", status_code=status_code)
+                return "error"
+        return "ok"
+
+    def _read_existing_cookie_file(self) -> Optional[str]:
+        """Read current cookie file text for rollback if API validation rejects new export."""
+        if not os.path.isfile(self.config.cookie_path):
+            return None
+        with (
+            contextlib.suppress(OSError),
+            open(self.config.cookie_path, "r", encoding="utf-8") as handle,
+        ):
+            return handle.read()
+        return None
+
+    def _rollback_cookie_file(self, previous_content: Optional[str]) -> None:
+        """Restore previous cookie file contents after a rejected export."""
+        if previous_content is not None:
+            with contextlib.suppress(OSError):
+                atomic_write_netscape_file(self.config.cookie_path, previous_content)
+        else:
+            with contextlib.suppress(OSError):
+                os.unlink(self.config.cookie_path)
 
     async def _freeze_export_and_close(self, session: CDPSession) -> Dict[str, Any]:
-        """Park browser on static robots.txt, dump cookies, close Chromium, and persist."""
+        """Park browser on static robots.txt, dump cookies, close Chromium, and validate."""
         await session.navigate(YOUTUBE_ROBOTS_URL, settle_seconds=1.5)
         cookies = await session.get_all_cookies()
         await session.close()
@@ -497,8 +584,16 @@ class BrowserCookieRefresher:
             self.last_error = "missing_youtube_auth_cookies"
             return {"refreshed": False, "reason": "missing_youtube_auth_cookies"}
 
+        previous_content = self._read_existing_cookie_file()
         netscape_text = format_netscape_cookies(cookies)
         atomic_write_netscape_file(self.config.cookie_path, netscape_text)
+
+        reload_status = await self._notify_api_reload()
+        if reload_status == "rejected":
+            self._rollback_cookie_file(previous_content)
+            self._last_refresh_mono = None
+            self.last_error = "api_cookie_validation_failed"
+            return {"refreshed": False, "reason": "api_cookie_validation_failed"}
 
         self.last_refresh_epoch = time.time()
         self._last_refresh_mono = time.monotonic()
@@ -506,13 +601,56 @@ class BrowserCookieRefresher:
         self._last_login_block_mono = None
         self.last_error = None
 
-        await self._notify_api_reload()
         logger.info("youtube_cookies_exported_from_chromium", cookie_count=len(cookies))
         return {
             "refreshed": True,
             "cookie_count": len(cookies),
             "last_refresh_epoch": self.last_refresh_epoch,
         }
+
+    def _handle_login_failure(self, login_err: str, page_loc: str) -> Dict[str, Any]:
+        """Record login error state and classify whether manual noVNC action is required."""
+        logger.warning("chromium_login_stopped", reason=login_err, page=page_loc)
+        if login_err in (
+            "captcha_challenge",
+            "google_browser_security_block",
+            "post_login_verification_timeout",
+            "totp_required_but_secret_not_configured",
+        ):
+            return self._mark_manual_login_needed(login_err)
+        self.last_error = login_err
+        return {"refreshed": False, "reason": login_err}
+
+    async def _run_refresh_attempt(self, force_relogin: bool) -> Tuple[Dict[str, Any], bool]:
+        """Execute one Chromium session refresh or forced re-login pass.
+
+        Returns:
+            Tuple of (result dict, whether Google login was performed in this pass).
+        """
+        session: Optional[CDPSession] = None
+        did_login = False
+        try:
+            session = await self._session_factory()
+            if force_relogin:
+                await self._clear_youtube_cookies(session)
+                need_login = True
+            else:
+                await session.navigate(YOUTUBE_HOME_URL, settle_seconds=4.0)
+                await self._handle_youtube_consent_if_needed(session)
+                need_login = not await self._is_youtube_logged_in(session)
+
+            if need_login:
+                did_login = True
+                login_err = await self._perform_google_login(session)
+                if login_err is not None:
+                    page_loc = await self._get_safe_page_location(session)
+                    await session.close()
+                    return self._handle_login_failure(login_err, page_loc), did_login
+
+            return await self._freeze_export_and_close(session), did_login
+        finally:
+            if session is not None:
+                await session.close()
 
     async def refresh_once(self, force: bool = False) -> Dict[str, Any]:
         """Open Chromium, refresh YouTube session (or log in), export cookies, and close."""
@@ -524,40 +662,20 @@ class BrowserCookieRefresher:
                     "last_refresh_epoch": self.last_refresh_epoch,
                 }
 
-            session: Optional[CDPSession] = None
             try:
-                session = await self._session_factory()
-                await session.navigate(YOUTUBE_HOME_URL, settle_seconds=4.0)
-                await self._handle_youtube_consent_if_needed(session)
-
-                if not await self._is_youtube_logged_in(session):
-                    login_err = await self._perform_google_login(session)
-                    if login_err is not None:
-                        page_loc = await self._get_safe_page_location(session)
-                        await session.close()
-                        logger.warning(
-                            "chromium_login_stopped",
-                            reason=login_err,
-                            page=page_loc,
-                        )
-                        if login_err in (
-                            "captcha_challenge",
-                            "google_browser_security_block",
-                            "post_login_verification_timeout",
-                            "totp_required_but_secret_not_configured",
-                        ):
-                            return self._mark_manual_login_needed(login_err)
-                        self.last_error = login_err
-                        return {"refreshed": False, "reason": login_err}
-
-                return await self._freeze_export_and_close(session)
+                result, did_login = await self._run_refresh_attempt(force_relogin=False)
+                if (
+                    not result.get("refreshed")
+                    and result.get("reason") == "api_cookie_validation_failed"
+                    and not did_login
+                ):
+                    logger.warning("youtube_session_cookies_rejected_by_api_forcing_relogin")
+                    result, _ = await self._run_refresh_attempt(force_relogin=True)
+                return result
             except Exception as e:
                 self.last_error = str(e)
                 logger.error("chromium_cookie_refresh_error", error=str(e))
                 return {"refreshed": False, "reason": f"error: {e}"}
-            finally:
-                if session is not None:
-                    await session.close()
 
     async def run_interactive_login(self, timeout_seconds: int = 600) -> Dict[str, Any]:
         """Open Chromium on noVNC display for one-time manual login, then auto-export."""
